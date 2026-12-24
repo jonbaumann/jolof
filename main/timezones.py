@@ -7,6 +7,9 @@ usual case in a slim container image.
 import zoneinfo
 
 from django.conf import settings
+from django.utils import timezone
+
+from .models import UserProfile
 
 # The list is fixed for the life of the process, and building the grouped form
 # is a few hundred string operations, so both are done once on import.
@@ -17,6 +20,29 @@ _NAME_SET = set(NAMES)
 def is_valid(name):
     """True if `name` is a timezone this machine knows about."""
     return bool(name) and name in _NAME_SET
+
+
+def for_user(user):
+    """The ZoneInfo the user picked, or None to follow settings.TIME_ZONE."""
+    if user is None or not user.is_authenticated:
+        return None
+    name = (
+        UserProfile.objects.filter(user=user)
+        .values_list('timezone', flat=True)
+        .first()
+    )
+    # A name the tz database no longer has (renamed or dropped between
+    # releases) falls back rather than raising on every page.
+    return zoneinfo.ZoneInfo(name) if is_valid(name) else None
+
+
+def today_for(user):
+    """Today's date where the user is.
+
+    For the API, whose token users TimezoneMiddleware never sees. Pages can
+    just call timezone.localdate().
+    """
+    return timezone.localdate(timezone=for_user(user) or timezone.get_default_timezone())
 
 
 def _label(name):

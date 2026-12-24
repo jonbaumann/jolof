@@ -3,8 +3,6 @@
 (The audit log's actor/collector middleware lives in main/audit.py, next to the
 signal handlers it feeds.)
 """
-import zoneinfo
-
 from django.http import HttpResponse
 from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
@@ -26,9 +24,9 @@ class TimezoneMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
-        name = self._user_timezone(request)
-        if name:
-            timezone.activate(zoneinfo.ZoneInfo(name))
+        user_timezone = timezones.for_user(getattr(request, 'user', None))
+        if user_timezone:
+            timezone.activate(user_timezone)
         else:
             # No preference: fall back to settings.TIME_ZONE.
             timezone.deactivate()
@@ -38,20 +36,6 @@ class TimezoneMiddleware:
             # Threads are reused between requests, so an activated timezone
             # would otherwise leak into whoever is served next.
             timezone.deactivate()
-
-    @staticmethod
-    def _user_timezone(request):
-        user = getattr(request, 'user', None)
-        if user is None or not user.is_authenticated:
-            return ''
-        name = (
-            UserProfile.objects.filter(user=user)
-            .values_list('timezone', flat=True)
-            .first()
-        )
-        # A name the tz database no longer has (renamed or dropped between
-        # releases) falls back rather than raising on every page.
-        return name if timezones.is_valid(name) else ''
 
 
 class ForcePasswordChangeMiddleware:

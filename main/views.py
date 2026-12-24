@@ -21,6 +21,7 @@ from django.core.files.base import ContentFile
 
 from main.models import ApiSession, ApiSettings, AuditLog, AuditSettings, Recipe, RecipeSlugHistory, Role, Tag, MealPlan, MealPlanGroup, WorkspaceItem, FreezerItem, UserProfile, Favorite
 from django.core.cache import cache
+from django.utils import timezone
 from bs4 import BeautifulSoup
 from io import BytesIO
 from PIL import Image
@@ -1200,7 +1201,7 @@ def recipe_export(request):
         if form.is_valid():
             selected = form.cleaned_data['fields']
             recipes = Recipe.objects.prefetch_related('tags').order_by('name')
-            filename = f"jolof-recipes-{date_class.today():%Y-%m-%d}.csv"
+            filename = f"jolof-recipes-{timezone.localdate():%Y-%m-%d}.csv"
             return csv_export.build_csv_response(recipes, selected, filename)
 
         # Keep whatever was ticked so the failed attempt isn't reset.
@@ -1873,7 +1874,7 @@ def meal_planner(request):
     try:
         current_date = date_class.fromisoformat(date_str)
     except (ValueError, AttributeError):
-        current_date = date_class.today()
+        current_date = timezone.localdate()
 
     context = _build_planner_context(request, current_date)
     context['app_version'] = settings.VERSION
@@ -1895,7 +1896,8 @@ def meal_planner(request):
 
 
 def _build_planner_context(request, current_date):
-    today = date_class.today()
+    # Today where the user is, not on the server (see TimezoneMiddleware).
+    today = timezone.localdate()
 
     group = _get_user_group(request.user)
     mp_filter = {'group': group} if group else {'user': request.user, 'group': None}
@@ -1968,7 +1970,7 @@ def _build_planner_context(request, current_date):
 def meal_planner_recipe_picker(request):
     date_str = request.GET.get('date', '')
     slot_num = request.GET.get('slot', '1')
-    nav_date = request.GET.get('nav_date', date_class.today().isoformat())
+    nav_date = request.GET.get('nav_date', timezone.localdate().isoformat())
     search_term = request.GET.get('search', '')
     custom_text = request.GET.get('custom_text', '')
     mode = request.GET.get('mode', 'slot')

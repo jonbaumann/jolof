@@ -10,6 +10,11 @@ Format rules (kept deliberately simple):
   e.g. `- Manage Tags - Added sorting and bulk tag removal.`
 - Newest version goes at the top.
 
+## 1.33.1
+- Meal Planner - "Today" now follows your preferred timezone instead of UTC.
+- REST API - The meal plan's default start date follows your preferred timezone too.
+- CSV Export - So does the date in the filename.
+
 ## 1.33.0
 - Messages - Adding, saving and deleting recipes now confirms with the same dismissible banner as the rest of the app.
 - Import from URL - Addresses on private or local networks are refused, for safety.

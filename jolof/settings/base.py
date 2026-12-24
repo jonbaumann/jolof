@@ -13,7 +13,7 @@ from decouple import config
 
 # The app version, shown in the footer and the What's New popup. Bump it with
 # each release and add a matching section to CHANGELOG.md.
-VERSION = '1.33.0'
+VERSION = '1.33.1'
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent

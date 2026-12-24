@@ -1093,6 +1093,32 @@ class UserTimezoneTests(TestCase):
             'username': 'cook', 'first_name': '', 'last_name': '', 'email': 'cook@example.com'})
         self.assertEqual(self._profile().timezone, 'America/New_York')
 
+    def test_the_planner_opens_on_the_users_today(self):
+        """Monday 02:00 UTC is still Sunday in New York, so even the week differs."""
+        moment = datetime.datetime(2026, 1, 19, 2, 0, tzinfo=datetime.timezone.utc)
+        for name, today in [
+            ('', date_class(2026, 1, 19)),
+            ('America/New_York', date_class(2026, 1, 18)),
+        ]:
+            with self.subTest(timezone=name):
+                self._set_timezone(name)
+                with mock.patch('django.utils.timezone.now', return_value=moment):
+                    context = self.client.get(reverse('meal-planner')).context
+
+                self.assertEqual(context['current_date'], today)
+                self.assertEqual(context['today_date'], today.isoformat())
+                self.assertTrue(context['current_day']['is_today'])
+                highlighted = [day['date'] for week in context['weeks']
+                               for day in week['days'] if day['is_today']]
+                self.assertEqual(highlighted, [today])
+
+    def test_the_recipe_picker_defaults_to_the_users_today(self):
+        moment = datetime.datetime(2026, 1, 19, 2, 0, tzinfo=datetime.timezone.utc)
+        self._set_timezone('America/New_York')
+        with mock.patch('django.utils.timezone.now', return_value=moment):
+            response = self.client.get(reverse('meal-planner-recipe-picker'))
+        self.assertEqual(response.context['nav_date'], '2026-01-18')
+
     def test_csv_export_follows_the_preference(self):
         """csv_fields uses timezone.localtime(), so it should need no changes."""
         recipe = Recipe.objects.create(name='Jollof Rice')
@@ -1103,6 +1129,13 @@ class UserTimezoneTests(TestCase):
         response = self.client.post(reverse('recipe-export'), {'fields': ['name', 'created_at']})
 
         self.assertIn('2026-01-16 10:00:00', response.content.decode())
+
+    def test_csv_export_filename_uses_the_users_today(self):
+        moment = datetime.datetime(2026, 1, 19, 2, 0, tzinfo=datetime.timezone.utc)
+        self._set_timezone('America/New_York')
+        with mock.patch('django.utils.timezone.now', return_value=moment):
+            response = self.client.post(reverse('recipe-export'), {'fields': ['name']})
+        self.assertIn('jolof-recipes-2026-01-18.csv', response['Content-Disposition'])
 
 
 class DietaryFlagTests(TestCase):
@@ -2567,6 +2600,20 @@ class ApiMealPlanTests(ApiTestCase):
         self.assertEqual([e['name'] for e in body['entries']], ['Shared'])
         self.assertEqual([i['name'] for i in self.get('/api/v1/workspace/').json()['items']], ['Jollof'])
         self.assertEqual([i['name'] for i in self.get('/api/v1/freezer/').json()['items']], ['Corn'])
+
+    def test_start_defaults_to_the_users_today(self):
+        """The token's user, not a browser session, decides the timezone."""
+        # Yesterday, so the mocked clock can't run past the session's idle timeout.
+        moment = (timezone.now() - timedelta(days=1)).replace(hour=2, minute=0)
+        for name, today in [
+            ('', moment.date()),
+            ('America/New_York', moment.date() - timedelta(days=1)),
+        ]:
+            with self.subTest(timezone=name):
+                UserProfile.objects.update_or_create(user=self.user, defaults={'timezone': name})
+                with mock.patch('django.utils.timezone.now', return_value=moment):
+                    body = self.get('/api/v1/meal-plan/').json()
+                self.assertEqual(body['start'], today.isoformat())
 
     def test_date_range(self):
         later = self.today + timedelta(days=30)

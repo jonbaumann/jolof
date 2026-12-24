@@ -15,7 +15,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .. import permissions as perms
-from .. import planner, recipe_query
+from .. import planner, recipe_query, timezones
 from ..models import ApiSession, ApiSettings, Favorite, MealPlan, Recipe, Tag, UserProfile
 from . import serializers as s
 from .authentication import create_session
@@ -285,7 +285,7 @@ household_field = inline_serializer('Household', {'id': serializers.IntegerField
 @extend_schema(
     tags=['meal planner'],
     parameters=[
-        OpenApiParameter('start', OpenApiTypes.DATE, description='Default: today.'),
+        OpenApiParameter('start', OpenApiTypes.DATE, description="Default: today, in the user's timezone."),
         OpenApiParameter('end', OpenApiTypes.DATE,
                          description=f'Inclusive. Default: {MEAL_PLAN_DEFAULT_DAYS} days from start. '
                                      f'At most {MEAL_PLAN_MAX_DAYS} days after start.'),
@@ -303,7 +303,7 @@ class MealPlanList(APIView):
     required_permission = perms.API_MEALPLAN_READ
 
     def get(self, request):
-        start = _date_param(request, 'start', date.today())
+        start = _date_param(request, 'start', timezones.today_for(request.user))
         end = _date_param(request, 'end', start + timedelta(days=MEAL_PLAN_DEFAULT_DAYS - 1))
         if end < start:
             raise exceptions.ValidationError({'end': ['Must not be before start.']})
