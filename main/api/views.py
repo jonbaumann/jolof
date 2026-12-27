@@ -1,26 +1,32 @@
-"""API endpoints. Read-only for now, apart from logging in and out.
+"""API endpoints.
 
-Each view names the permission it needs in `required_permission`, which
-permissions.RolePermission checks -- the API counterpart of @require.
+Each view names the permission it needs in `required_permission`, or one for
+reading and one for writing with read_write(), which permissions.RolePermission
+checks -- the API counterpart of @require.
 """
 from datetime import date, timedelta
 
+import requests
 from django.contrib.auth import authenticate
 from django.db.models import Count, Q
+from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, inline_serializer
+from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_view, inline_serializer
 from rest_framework import exceptions, generics, serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .. import permissions as perms
-from .. import planner, recipe_query, timezones
-from ..models import ApiSession, ApiSettings, Favorite, MealPlan, Recipe, Tag, UserProfile
+from .. import planner, recipe_query, safe_fetch, scraping, timezones
+from ..models import (
+    ApiSession, ApiSettings, Favorite, FreezerItem, MealPlan, Recipe, Tag, UserProfile, WorkspaceItem,
+)
+from . import recipe_writes
 from . import serializers as s
 from .authentication import create_session
-from .exceptions import api_error
-from .permissions import ANY_API
+from .exceptions import Conflict, api_error
+from .permissions import ANY_API, read_write
 from .throttling import LoginThrottle
 
 
@@ -90,6 +96,12 @@ class SessionInfo(APIView):
         return Response(s.SessionSerializer(_session_payload(request.auth, request.user)).data)
 
 
+def _validated(serializer_class, request):
+    serializer = serializer_class(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    return serializer.validated_data
+
+
 # --- Recipes -----------------------------------------------------------------
 
 def _flag(request, name):
@@ -122,7 +134,15 @@ RATING_FILTERS = {
 }
 
 
-@extend_schema(
+def _recipe_response(request, pk, status=status.HTTP_200_OK):
+    """One recipe in full, as it now is in the database."""
+    recipe = Recipe.objects.prefetch_related('tags').get(pk=pk)
+    favorite_ids = Favorite.objects.filter(user=request.user, recipe_id=pk).values_list('recipe_id', flat=True)
+    context = {'request': request, 'favorite_ids': set(favorite_ids)}
+    return Response(s.RecipeFullSerializer(recipe, context=context).data, status=status)
+
+
+@extend_schema_view(get=extend_schema(
     tags=['recipes'],
     parameters=[
         OpenApiParameter('view', str, enum=RECIPE_VIEWS, default='summary',
@@ -145,11 +165,11 @@ RATING_FILTERS = {
         OpenApiParameter('ids', str, description='Comma-separated recipe ids, e.g. 3,17,42.'),
         OpenApiParameter('sort', str, enum=recipe_query.SORT_KEYS, default=recipe_query.DEFAULT_SORT),
     ],
-)
+))
 class RecipeList(generics.ListAPIView):
-    """Search, filter, sort and page through recipes."""
+    """Search, filter, sort and page through recipes, or add one."""
 
-    required_permission = perms.API_RECIPE_READ
+    required_permission = read_write(perms.API_RECIPE_READ, perms.API_RECIPE_READ_WRITE)
 
     def initial(self, request, *args, **kwargs):
         super().initial(request, *args, **kwargs)
@@ -218,21 +238,87 @@ class RecipeList(generics.ListAPIView):
             qs = qs.prefetch_related('tags')
         return qs
 
+    @extend_schema(tags=['recipes'], request=s.RecipeCreateSerializer, responses={201: s.RecipeFullSerializer})
+    def post(self, request):
+        """Add a recipe."""
+        recipe = recipe_writes.create(_validated(s.RecipeCreateSerializer, request))
+        return _recipe_response(request, recipe.pk, status.HTTP_201_CREATED)
 
-@extend_schema(tags=['recipes'], responses=s.RecipeFullSerializer)
-class RecipeDetail(generics.RetrieveAPIView):
+
+class RecipeDetail(APIView):
     """One recipe, in full."""
 
-    required_permission = perms.API_RECIPE_READ
-    serializer_class = s.RecipeFullSerializer
-    queryset = Recipe.objects.prefetch_related('tags')
+    required_permission = read_write(perms.API_RECIPE_READ, perms.API_RECIPE_READ_WRITE)
 
-    def get_serializer_context(self):
-        context = super().get_serializer_context()
-        context['favorite_ids'] = set(
-            Favorite.objects.filter(user=self.request.user, recipe_id=self.kwargs['pk'])
-            .values_list('recipe_id', flat=True))
-        return context
+    @extend_schema(tags=['recipes'], responses=s.RecipeFullSerializer)
+    def get(self, request, pk):
+        get_object_or_404(Recipe, pk=pk)
+        return _recipe_response(request, pk)
+
+    @extend_schema(tags=['recipes'], request=s.RecipeUpdateSerializer, responses=s.RecipeFullSerializer)
+    def patch(self, request, pk):
+        """Change the fields sent, leaving the rest alone."""
+        recipe_writes.update(pk, _validated(s.RecipeUpdateSerializer, request))
+        return _recipe_response(request, pk)
+
+    @extend_schema(tags=['recipes'], responses={204: None}, parameters=[
+        OpenApiParameter('force', bool, description='Delete it even if it is in a meal plan, workspace or '
+                         'freezer. Without this, that answers 409.')])
+    def delete(self, request, pk):
+        """Delete a recipe for good, and take it out of every planner."""
+        recipe_writes.delete(pk, force=_flag(request, 'force'))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RecipeFavorite(APIView):
+    """The caller's own favorites. Only takes read access, as on the web: it
+    changes nothing anyone else sees."""
+
+    required_permission = perms.API_RECIPE_READ
+
+    @extend_schema(tags=['recipes'], request=None, responses={204: None})
+    def put(self, request, pk):
+        """Add to your favorites."""
+        Favorite.objects.get_or_create(user=request.user, recipe=get_object_or_404(Recipe, pk=pk))
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @extend_schema(tags=['recipes'], responses={204: None})
+    def delete(self, request, pk):
+        """Take out of your favorites."""
+        # One at a time, so the audit log hears about it.
+        for favorite in Favorite.objects.filter(user=request.user, recipe=get_object_or_404(Recipe, pk=pk)):
+            favorite.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+class RecipeImport(APIView):
+    """Read a recipe off a web page, without saving it."""
+
+    # Makes the server fetch a page, so it takes write access, as on the web.
+    required_permission = {'POST': perms.API_RECIPE_READ_WRITE}
+
+    @extend_schema(tags=['recipes'], request=s.RecipeImportSerializer, responses=s.RecipeDraftSerializer)
+    def post(self, request):
+        url = _validated(s.RecipeImportSerializer, request)['url']
+        try:
+            found, soup = scraping.fetch_recipe_page(url)
+        except safe_fetch.UnsafeURL as e:
+            raise exceptions.ValidationError({'url': [str(e)]})
+        except requests.HTTPError as e:
+            raise exceptions.ValidationError({'url': [f'The site answered {e.response.status_code}.']})
+        except requests.RequestException:
+            raise exceptions.ValidationError({'url': ["Couldn't reach that site."]})
+
+        # Pages can put anything in these, so only text gets through.
+        draft = {name: found[name].strip() if isinstance(found.get(name), str) else ''
+                 for name in ('name', 'description', 'ingredients', 'instructions')}
+        draft['instructions'] = scraping.clean_instructions(draft['instructions']).strip()
+        image_url = scraping.find_recipe_image(soup, url) or ''
+        return Response({
+            **draft,
+            'source_url': url,
+            'image_from_url': image_url if image_url.startswith(('http://', 'https://')) else None,
+        })
 
 
 @extend_schema(tags=['recipes'], parameters=[
@@ -282,7 +368,17 @@ household_field = inline_serializer('Household', {'id': serializers.IntegerField
                                                   'name': serializers.CharField()}, allow_null=True)
 
 
-@extend_schema(
+def _slot_taken(exc, how):
+    return Conflict('slot_taken', f'"{exc.entry.display_name}" is already in that slot. '
+                    f'Leave out slot to add to the end of the day, or send {how}.',
+                    entry=s.MealPlanEntrySerializer(exc.entry).data)
+
+
+def _day_full():
+    return Conflict('day_full', f'That day already has {planner.MAX_MEAL_SLOTS} meals, the most a day can hold.')
+
+
+@extend_schema_view(get=extend_schema(
     tags=['meal planner'],
     parameters=[
         OpenApiParameter('start', OpenApiTypes.DATE, description="Default: today, in the user's timezone."),
@@ -296,11 +392,11 @@ household_field = inline_serializer('Household', {'id': serializers.IntegerField
         'end': serializers.DateField(),
         'entries': s.MealPlanEntrySerializer(many=True),
     }),
-)
+))
 class MealPlanList(APIView):
     """What's planned for each day, for the caller's household (or their own planner)."""
 
-    required_permission = perms.API_MEALPLAN_READ
+    required_permission = read_write(perms.API_MEALPLAN_READ, perms.API_MEALPLAN_READ_WRITE)
 
     def get(self, request):
         start = _date_param(request, 'start', timezones.today_for(request.user))
@@ -321,10 +417,72 @@ class MealPlanList(APIView):
         })
 
 
+    @extend_schema(tags=['meal planner'], request=s.MealPlanCreateSerializer,
+                   responses={201: s.MealPlanEntrySerializer, 200: s.MealPlanEntrySerializer})
+    def post(self, request):
+        """Plan a meal. 201 for a new entry, 200 when it replaced one."""
+        try:
+            entry, created = planner.plan_meal(
+                request.user, **_validated(s.MealPlanCreateSerializer, request))
+        except planner.SlotTaken as e:
+            raise _slot_taken(e, 'replace=true to overwrite it')
+        except planner.DayFull:
+            raise _day_full()
+        return Response(s.MealPlanEntrySerializer(entry).data,
+                        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+
+
+class MealPlanEntry(APIView):
+    """One planned meal."""
+
+    required_permission = {'PATCH': perms.API_MEALPLAN_READ_WRITE, 'DELETE': perms.API_MEALPLAN_READ_WRITE}
+
+    def get_entry(self, request, pk):
+        return get_object_or_404(MealPlan, pk=pk, **planner.owner_filter(request.user))
+
+    @extend_schema(tags=['meal planner'], request=s.MealPlanMoveSerializer, responses=inline_serializer(
+        'MovedMealPlanEntry', {
+            'entry': s.MealPlanEntrySerializer(),
+            'swapped_with': s.MealPlanEntrySerializer(allow_null=True),
+        }))
+    def patch(self, request, pk):
+        """Move a meal to another day or slot."""
+        entry = self.get_entry(request, pk)
+        data = _validated(s.MealPlanMoveSerializer, request)
+        day, slot = data.get('date', entry.date), data.get('slot')
+        if slot is None and day == entry.date:
+            slot = entry.slot  # Already on that day, so there's nowhere to go.
+        try:
+            entry, other = planner.move_meal(request.user, pk, day, slot=slot, swap=data['swap'])
+        except MealPlan.DoesNotExist:
+            raise exceptions.NotFound()
+        except planner.SlotTaken as e:
+            raise _slot_taken(e, 'swap=true to trade places')
+        except planner.DayFull:
+            raise _day_full()
+        return Response({
+            'entry': s.MealPlanEntrySerializer(entry).data,
+            'swapped_with': s.MealPlanEntrySerializer(other).data if other else None,
+        })
+
+    @extend_schema(tags=['meal planner'], responses={204: None})
+    def delete(self, request, pk):
+        """Take a meal off the plan."""
+        self.get_entry(request, pk).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class _PlannerItems(APIView):
-    required_permission = perms.API_MEALPLAN_READ
+    required_permission = read_write(perms.API_MEALPLAN_READ, perms.API_MEALPLAN_READ_WRITE)
+    model = None
     items = None
     serializer_class = None
+
+    def add(self, request):
+        item, created = planner.add_item(self.model, request.user,
+                                         **_validated(s.PlannedThingSerializer, request))
+        return Response(self.serializer_class(item).data,
+                        status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def get(self, request):
         return Response({
@@ -333,23 +491,59 @@ class _PlannerItems(APIView):
         })
 
 
-@extend_schema(tags=['meal planner'], responses=inline_serializer('Workspace', {
+class _PlannerItem(APIView):
+    required_permission = {'DELETE': perms.API_MEALPLAN_READ_WRITE}
+    model = None
+
+    @extend_schema(tags=['meal planner'], responses={204: None})
+    def delete(self, request, pk):
+        get_object_or_404(self.model, pk=pk, **planner.owner_filter(request.user)).delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+@extend_schema_view(get=extend_schema(tags=['meal planner'], responses=inline_serializer('Workspace', {
     'household': household_field,
     'items': s.WorkspaceItemSerializer(many=True),
-}))
+})))
 class WorkspaceList(_PlannerItems):
     """Recipes and notes staged in the planner's workspace, newest first."""
 
+    model = WorkspaceItem
     items = planner.workspace_items
     serializer_class = s.WorkspaceItemSerializer
 
+    @extend_schema(tags=['meal planner'], request=s.PlannedThingSerializer,
+                   responses={201: s.WorkspaceItemSerializer, 200: s.WorkspaceItemSerializer})
+    def post(self, request):
+        """Add a recipe or some text. 200 when the recipe was already there."""
+        return self.add(request)
 
-@extend_schema(tags=['meal planner'], responses=inline_serializer('Freezer', {
+
+class WorkspaceEntry(_PlannerItem):
+    """Take something out of the workspace."""
+
+    model = WorkspaceItem
+
+
+@extend_schema_view(get=extend_schema(tags=['meal planner'], responses=inline_serializer('Freezer', {
     'household': household_field,
     'items': s.FreezerItemSerializer(many=True),
-}))
+})))
 class FreezerList(_PlannerItems):
     """What's in the freezer, newest first."""
 
+    model = FreezerItem
     items = planner.freezer_items
     serializer_class = s.FreezerItemSerializer
+
+    @extend_schema(tags=['meal planner'], request=s.PlannedThingSerializer,
+                   responses={201: s.FreezerItemSerializer, 200: s.FreezerItemSerializer})
+    def post(self, request):
+        """Add a recipe or some text. 200 when the recipe was already there."""
+        return self.add(request)
+
+
+class FreezerEntry(_PlannerItem):
+    """Take something out of the freezer."""
+
+    model = FreezerItem

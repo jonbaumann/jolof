@@ -7,7 +7,10 @@
     <div class="container">
         <div class="row">
             <div class="col col-md-1">
-                <a class="btn btn-outline-primary " href="/recipe-delete/{{id}}/confirm/">Yes</a>
+                <form method="post" action="{% url 'recipe-delete-confirm' id %}">
+                    {% csrf_token %}
+                    <button type="submit" class="btn btn-outline-primary">Yes</button>
+                </form>
             </div>
             <div class="col col-md-1">
                 <a class="btn btn-outline-secondary " href="{% url 'recipe-detail' slug %}">Cancel</a>

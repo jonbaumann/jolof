@@ -13,7 +13,7 @@ from decouple import config
 
 # The app version, shown in the footer and the What's New popup. Bump it with
 # each release and add a matching section to CHANGELOG.md.
-VERSION = '1.33.1'
+VERSION = '1.34.0'
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -189,7 +189,7 @@ REST_FRAMEWORK = {
 
 SPECTACULAR_SETTINGS = {
     'TITLE': 'Jolof API',
-    'DESCRIPTION': 'Read recipes, tags and the meal planner. Log in at auth/login/ '
+    'DESCRIPTION': 'Read and change recipes and the meal planner. Log in at auth/login/ '
                    'for a session token, then send it as an "Authorization: Bearer" header. '
                    'The API Reference page in Jolof (user menu) explains each endpoint with examples.',
     'VERSION': '1',

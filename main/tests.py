@@ -3,6 +3,7 @@ import os
 import shutil
 import tempfile
 from datetime import date as date_class, timedelta
+from io import BytesIO
 from unittest import mock
 from urllib.parse import quote
 
@@ -14,6 +15,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from PIL import Image
 
 from main import audit, permissions, recipe_query, safe_fetch, timezones, views
 from main.api import authentication as api_auth
@@ -2299,6 +2301,19 @@ class ApiTestCase(TestCase):
         token = token or getattr(self, 'token', None) or self.token_for()
         return self.client.get(path, params, HTTP_AUTHORIZATION=f'Bearer {token}')
 
+    def send(self, method, path, body=None, token=None):
+        token = token or getattr(self, 'token', None) or self.token_for()
+        return getattr(self.client, method)(f'/api/v1/{path}', body, content_type='application/json',
+                                            HTTP_AUTHORIZATION=f'Bearer {token}')
+
+    def assertError(self, response, status, code, field=None):
+        self.assertEqual(response.status_code, status, response.content)
+        error = response.json()['error']
+        self.assertEqual(error['code'], code)
+        if field:
+            self.assertIn(field, error['fields'])
+        return error
+
 
 class ApiAuthTests(ApiTestCase):
 
@@ -2459,8 +2474,11 @@ class ApiAuthTests(ApiTestCase):
             if pattern.name in unguarded:
                 continue
             with self.subTest(name=pattern.name):
-                self.assertTrue(getattr(view_class, 'required_permission', None),
-                                'New API view without required_permission.')
+                required = getattr(view_class, 'required_permission', None)
+                self.assertTrue(required, 'New API view without required_permission.')
+                if isinstance(required, dict):
+                    handled = {m.upper() for m in ('get', 'post', 'put', 'patch', 'delete') if hasattr(view_class, m)}
+                    self.assertLessEqual(handled, set(required), 'Method without a permission.')
 
     def test_docs_need_a_logged_in_user_with_api_access(self):
         self.assertEqual(self.client.get('/api/v1/schema/').status_code, 403)
@@ -2627,6 +2645,347 @@ class ApiMealPlanTests(ApiTestCase):
         self.assertEqual(backwards.status_code, 400)
 
 
+class ApiWriteTestCase(ApiTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.writer = self.make_user('writer', permissions.system_role(permissions.READ_WRITE))
+        self.token = self.token_for('writer')
+
+
+@override_settings(STORAGES=_LOCAL_STORAGES, MEDIA_ROOT=_TEST_MEDIA_ROOT)
+class ApiRecipeWriteTests(ApiWriteTestCase):
+
+    REQUIRED = {'name': 'Pho', 'ingredients': 'noodles', 'instructions': 'boil'}
+
+    def add(self, **fields):
+        return self.send('post', 'recipes/', {**self.REQUIRED, **fields})
+
+    def picture(self, size=(300, 300)):
+        """What fetching a picture from the web returns."""
+        out = BytesIO()
+        Image.new('RGB', size).save(out, format='JPEG')
+        return mock.Mock(content=out.getvalue(), raise_for_status=lambda: None)
+
+    def test_create(self):
+        response = self.add(rating=4, vegan=True, tags=['cuisine:thai', 'course:main'],
+                            source_url='https://example.com/pho')
+        self.assertEqual(response.status_code, 201, response.content)
+        body = response.json()
+        self.assertEqual((body['name'], body['slug'], body['rating']), ('Pho', 'pho', 4))
+        self.assertEqual(body['tags'], ['course:main', 'cuisine:thai'])
+        recipe = Recipe.objects.get(pk=body['id'])
+        self.assertEqual((recipe.url, recipe.notes, recipe.vegan, recipe.vegetarian),
+                         ('https://example.com/pho', '', True, False))
+        self.assertFalse(recipe.is_public)
+
+    def test_create_validation(self):
+        for field, value in [('name', 'x' * 101), ('ingredients', ''), ('instructions', None), ('rating', 6),
+                             ('source_url', 'javascript:alert(1)'), ('source_url', 'example.com'),
+                             ('tags', ['nocolon']), ('tags', 'a:b'), ('tags', [3]), ('tags', ['a:b,c:d']),
+                             ('is_public', True), ('ratng', 3), ('vegan', None)]:
+            with self.subTest(field=field, value=value):
+                self.assertError(self.add(**{field: value}), 400, 'invalid', field)
+        self.assertError(self.send('post', 'recipes/', {'name': 'x'}), 400, 'invalid', 'ingredients')
+        self.assertError(self.send('post', 'recipes/', ['x']), 400, 'invalid')
+        self.assertFalse(Recipe.objects.exists())
+
+    def test_patch_changes_only_what_is_sent(self):
+        recipe = Recipe.objects.create(name='Pho', ingredients='noodles', instructions='boil', notes='mine', rating=3)
+        response = self.send('patch', f'recipes/{recipe.pk}/', {'name': 'Pho Bo', 'rating': None})
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual((response.json()['slug'], response.json()['rating']), ('pho-bo', None))
+        recipe.refresh_from_db()
+        self.assertEqual((recipe.notes, recipe.ingredients), ('mine', 'noodles'))
+        self.assertError(self.send('patch', f'recipes/{recipe.pk}/', {}), 400, 'invalid')
+        self.assertError(self.send('patch', 'recipes/99999/', {'rating': 1}), 404, 'not_found')
+
+    def test_patch_tags(self):
+        recipe = Recipe.objects.create(name='Pho')
+        thai = Tag.objects.create(label='cuisine', value='thai')
+        recipe.tags.add(thai, Tag.objects.create(label='course', value='main'))
+        path = f'recipes/{recipe.pk}/'
+        body = self.send('patch', path, {'add_tags': ['season:winter'], 'remove_tags': ['Course:Main', 'no:such']}).json()
+        self.assertEqual(body['tags'], ['cuisine:thai', 'season:winter'])
+        self.assertEqual(self.send('patch', path, {'tags': ['Cuisine:Thai']}).json()['tags'], ['cuisine:thai'])
+        self.assertEqual(self.send('patch', path, {'tags': []}).json()['tags'], [])
+        self.assertError(self.send('patch', path, {'tags': [], 'add_tags': ['a:b']}), 400, 'invalid', 'tags')
+
+    def test_expected_updated_at(self):
+        recipe_id = self.add().json()['id']
+        path = f'recipes/{recipe_id}/'
+        seen = self.get(f'/api/v1/{path}').json()['updated_at']
+        # Someone changes just the tags in a browser.
+        self.client.force_login(self.writer)
+        self.client.post(reverse('update-tags', args=[recipe_id]), {'tags': 'cuisine:thai'})
+        error = self.assertError(
+            self.send('patch', path, {'rating': 2, 'expected_updated_at': seen}), 409, 'recipe_changed')
+        self.assertIsNone(Recipe.objects.get().rating)
+        # The answer says what to expect instead.
+        retry = self.send('patch', path, {'rating': 2, 'expected_updated_at': error['details']['updated_at']})
+        self.assertEqual(retry.status_code, 200, retry.content)
+
+    def test_delete(self):
+        recipe = Recipe.objects.create(name='Pho')
+        self.assertEqual(self.send('delete', f'recipes/{recipe.pk}/').status_code, 204)
+        self.assertFalse(Recipe.objects.exists())
+        self.assertError(self.send('delete', f'recipes/{recipe.pk}/'), 404, 'not_found')
+
+    def test_delete_in_use_needs_force(self):
+        recipe = Recipe.objects.create(name='Pho')
+        # In someone else's planner, which the caller can't see.
+        MealPlan.objects.create(user=self.user, date=date_class.today(), slot=1, recipe=recipe)
+        error = self.assertError(self.send('delete', f'recipes/{recipe.pk}/'), 409, 'recipe_in_use')
+        self.assertEqual(error['details']['used_in'], {'meal_plans': 1, 'workspaces': 0, 'freezers': 0})
+        self.assertTrue(Recipe.objects.exists())
+        self.assertEqual(self.send('delete', f'recipes/{recipe.pk}/?force=true').status_code, 204)
+        self.assertFalse(MealPlan.objects.exists())
+
+    def test_image_from_url(self):
+        storage = Recipe._meta.get_field('image').storage
+        with mock.patch.object(safe_fetch, 'get', side_effect=lambda *a, **k: self.picture()):
+            first = Recipe.objects.get(pk=self.add(image_from_url='https://a.example/photo.jpg').json()['id'])
+            second = Recipe.objects.get(pk=self.add(image_from_url='https://b.example/photo.jpg').json()['id'])
+            self.assertNotEqual(first.image.name, second.image.name)
+            old = first.image.name
+            self.send('patch', f'recipes/{first.pk}/', {'image_from_url': 'https://a.example/new.jpg'})
+        first.refresh_from_db()
+        self.assertNotEqual(first.image.name, old)
+        self.assertFalse(storage.exists(old))
+        self.assertTrue(storage.exists(first.image.name))
+        cleared = self.send('patch', f'recipes/{first.pk}/', {'image_from_url': None})
+        self.assertIsNone(cleared.json()['image_url'])
+        self.assertFalse(storage.exists(first.image.name))
+
+    def test_clearing_an_image_another_recipe_shares_keeps_the_file(self):
+        first = Recipe.objects.create(name='One')
+        first.image.save('shared.png', ContentFile(ONE_PIXEL_PNG))
+        Recipe.objects.create(name='Two', image=first.image.name)
+        self.send('patch', f'recipes/{first.pk}/', {'image_from_url': None})
+        self.assertTrue(first.image.storage.exists(Recipe.objects.get(name='Two').image.name))
+
+    def test_bad_images_save_nothing(self):
+        for fetched in (self.picture(size=(50, 50)), mock.Mock(content=b'<html>', raise_for_status=lambda: None)):
+            with mock.patch.object(safe_fetch, 'get', return_value=fetched):
+                self.assertError(self.add(image_from_url='https://a.example/x.jpg'), 400, 'invalid', 'image_from_url')
+        self.assertError(self.add(image_from_url='http://127.0.0.1/x.jpg'), 400, 'invalid', 'image_from_url')
+        self.assertFalse(Recipe.objects.exists())
+
+    def test_import_returns_a_draft_that_can_be_posted(self):
+        page = mock.Mock(raise_for_status=lambda: None, content=b"""<script type="application/ld+json">
+            {"@type": "Recipe", "name": "Poutine", "description": null, "image": "/p.jpg",
+             "recipeIngredient": ["fries", "curds"], "recipeInstructions": [{"text": "Fry."}, {"text": "Mix."}]}
+            </script>""")
+        with mock.patch.object(safe_fetch, 'get', return_value=page):
+            response = self.send('post', 'recipes/import/', {'url': 'https://a.example/poutine'})
+        self.assertEqual(response.status_code, 200, response.content)
+        draft = response.json()
+        self.assertEqual(draft, {
+            'name': 'Poutine', 'description': '', 'ingredients': 'fries\ncurds',
+            'instructions': '1. Fry.\n\n2. Mix.', 'source_url': 'https://a.example/poutine',
+            'image_from_url': 'https://a.example/p.jpg'})
+        self.assertFalse(Recipe.objects.exists())
+        with mock.patch.object(safe_fetch, 'get', return_value=self.picture()):
+            self.assertEqual(self.send('post', 'recipes/', draft).status_code, 201)
+
+    def test_import_refuses_private_addresses(self):
+        self.assertError(self.send('post', 'recipes/import/', {'url': 'http://127.0.0.1/'}), 400, 'invalid', 'url')
+
+    def test_favorites_need_only_read_and_are_your_own(self):
+        recipe = Recipe.objects.create(name='Pho')
+        reader = self.token_for('agent')
+        for _ in range(2):
+            self.assertEqual(self.send('put', f'recipes/{recipe.pk}/favorite/', token=reader).status_code, 204)
+        self.assertEqual([f.user for f in Favorite.objects.all()], [self.user])
+        self.send('delete', f'recipes/{recipe.pk}/favorite/')  # The writer's, who has none.
+        self.assertEqual(Favorite.objects.count(), 1)
+        self.assertEqual(self.send('delete', f'recipes/{recipe.pk}/favorite/', token=reader).status_code, 204)
+        self.assertFalse(Favorite.objects.exists())
+
+    def test_changes_are_credited_to_the_tokens_user(self):
+        """Even when the request also carries someone else's browser session."""
+        self.client.force_login(User.objects.get(username='founder'))
+        recipe_id = self.add(tags=['a:b']).json()['id']
+        self.send('patch', f'recipes/{recipe_id}/', {'rating': 1})
+        entries = AuditLog.objects.filter(object_type='Recipe')
+        self.assertEqual([(e.action, e.actor) for e in entries.order_by('id')],
+                         [('created', self.writer), ('updated', self.writer)])
+
+
+class ApiWritePermissionTests(ApiWriteTestCase):
+
+    def test_read_access_cannot_write(self):
+        recipe = Recipe.objects.create(name='Pho')
+        entry = MealPlan.objects.create(user=self.user, date=date_class.today(), slot=1, custom_text='x')
+        reader = self.token_for('agent')
+        for method, path in [('post', 'recipes/'), ('post', 'recipes/import/'), ('patch', f'recipes/{recipe.pk}/'),
+                             ('delete', f'recipes/{recipe.pk}/'), ('post', 'meal-plan/'),
+                             ('patch', f'meal-plan/{entry.pk}/'), ('delete', f'meal-plan/{entry.pk}/'),
+                             ('post', 'workspace/'), ('delete', 'workspace/1/'),
+                             ('post', 'freezer/'), ('delete', 'freezer/1/')]:
+            with self.subTest(method=method, path=path):
+                self.assertError(self.send(method, path, {}, token=reader), 403, 'permission_denied')
+
+    def test_recipe_and_planner_writes_are_separate(self):
+        self.make_user('planner', Role.objects.create(name='Planner', permissions=['api-mealplan-read-write']))
+        token = self.token_for('planner')
+        self.assertError(self.send('post', 'recipes/', {}, token=token), 403, 'permission_denied')
+        self.assertEqual(self.send('post', 'freezer/', {'custom_text': 'Corn'}, token=token).status_code, 201)
+
+    def test_unsupported_method_is_405(self):
+        self.assertError(self.send('put', 'recipes/1/', {}), 405, 'method_not_allowed')
+
+
+class ApiPlannerWriteTests(ApiWriteTestCase):
+
+    DAY, NEXT = '2026-10-26', '2026-10-27'
+
+    def setUp(self):
+        super().setUp()
+        self.recipe = Recipe.objects.create(name='Jollof')
+
+    def plan(self, **body):
+        return self.send('post', 'meal-plan/', {'date': self.DAY, **body})
+
+    def test_plan_fills_the_day_in_order_up_to_the_cap(self):
+        first = self.plan(recipe_id=self.recipe.pk)
+        self.assertEqual(first.status_code, 201, first.content)
+        self.assertEqual((first.json()['slot'], first.json()['name']), (1, 'Jollof'))
+        for slot in range(2, 7):
+            self.assertEqual(self.plan(custom_text='Leftovers').json()['slot'], slot)
+        self.assertError(self.plan(custom_text='Too much'), 409, 'day_full')
+        self.assertEqual(MealPlan.objects.filter(user=self.writer, group=None).count(), 6)
+
+    def test_a_filled_slot_needs_replace(self):
+        entry = self.plan(custom_text='Old').json()
+        error = self.assertError(self.plan(slot=1, custom_text='New'), 409, 'slot_taken')
+        self.assertEqual(error['details']['entry']['name'], 'Old')
+        replaced = self.plan(slot=1, recipe_id=self.recipe.pk, replace=True)
+        self.assertEqual(replaced.status_code, 200)
+        self.assertEqual((replaced.json()['id'], replaced.json()['name']), (entry['id'], 'Jollof'))
+        self.assertEqual(replaced.json()['custom_text'], '')
+
+    def test_plan_validation(self):
+        for body in ({}, {'recipe_id': self.recipe.pk, 'custom_text': 'x'}, {'recipe_id': 99999},
+                     {'custom_text': 'x' * 201}, {'custom_text': ' '}, {'custom_text': 'x', 'slot': 0},
+                     {'custom_text': 'x', 'date': 'monday'}, {'custom_text': 'x', 'replace': True}):
+            with self.subTest(body=body):
+                self.assertError(self.plan(**body), 400, 'invalid')
+        self.assertFalse(MealPlan.objects.exists())
+
+    def test_move_and_swap_keep_ids(self):
+        one = self.plan(custom_text='One').json()['id']
+        two = self.plan(custom_text='Two', date=self.NEXT).json()['id']
+        path = f'meal-plan/{one}/'
+        self.assertError(self.send('patch', path, {'date': self.NEXT, 'slot': 1}), 409, 'slot_taken')
+        swapped = self.send('patch', path, {'date': self.NEXT, 'slot': 1, 'swap': True}).json()
+        self.assertEqual((swapped['entry']['id'], swapped['entry']['date']), (one, self.NEXT))
+        self.assertEqual((swapped['swapped_with']['id'], swapped['swapped_with']['date']), (two, self.DAY))
+        self.assertEqual(MealPlan.objects.get(pk=one).custom_text, 'One')
+        moved = self.send('patch', path, {'date': self.DAY}).json()
+        self.assertEqual((moved['entry']['date'], moved['entry']['slot']), (self.DAY, 2))
+        self.assertIsNone(moved['swapped_with'])
+        # Already on that day: stays put.
+        self.assertEqual(self.send('patch', path, {'date': self.DAY}).json()['entry']['slot'], 2)
+
+    def test_move_to_a_full_day(self):
+        for _ in range(6):
+            self.plan(custom_text='x')
+        entry = self.plan(custom_text='y', date=self.NEXT).json()['id']
+        self.assertError(self.send('patch', f'meal-plan/{entry}/', {'date': self.DAY}), 409, 'day_full')
+        self.assertEqual(
+            self.send('patch', f'meal-plan/{entry}/', {'date': self.DAY, 'slot': 3, 'swap': True}).status_code, 200)
+
+    def test_other_peoples_entries_are_out_of_reach(self):
+        entry = MealPlan.objects.create(user=self.user, date=self.DAY, slot=1, custom_text='Theirs')
+        item = FreezerItem.objects.create(user=self.user, custom_text='Theirs')
+        self.assertError(self.send('patch', f'meal-plan/{entry.pk}/', {'slot': 2}), 404, 'not_found')
+        self.assertError(self.send('delete', f'meal-plan/{entry.pk}/'), 404, 'not_found')
+        self.assertError(self.send('delete', f'freezer/{item.pk}/'), 404, 'not_found')
+        # Their slot 1 doesn't fill this user's.
+        self.assertEqual(self.plan(slot=1, custom_text='Mine').status_code, 201)
+
+    def test_household_members_share_writes(self):
+        household = MealPlanGroup.objects.create(name='Home')
+        UserProfile.objects.filter(user__in=[self.user, self.writer]).update(household=household)
+        entry = self.plan(custom_text='Shared').json()
+        self.assertEqual(MealPlan.objects.get().group, household)
+        self.assertEqual(self.get('/api/v1/meal-plan/', token=self.token_for('agent'), start=self.DAY)
+                         .json()['entries'][0]['id'], entry['id'])
+        self.assertEqual(self.send('delete', f"meal-plan/{entry['id']}/").status_code, 204)
+
+    def test_workspace_and_freezer(self):
+        for path in ('workspace/', 'freezer/'):
+            with self.subTest(path=path):
+                added = self.send('post', path, {'recipe_id': self.recipe.pk})
+                self.assertEqual(added.status_code, 201, added.content)
+                again = self.send('post', path, {'recipe_id': self.recipe.pk})
+                self.assertEqual((again.status_code, again.json()['id']), (200, added.json()['id']))
+                self.assertEqual(self.send('post', path, {'custom_text': 'Corn'}).status_code, 201)
+                self.assertError(self.send('post', path, {}), 400, 'invalid')
+                self.assertEqual(self.send('delete', f"{path}{added.json()['id']}/").status_code, 204)
+                self.assertEqual([i['name'] for i in self.get(f'/api/v1/{path}').json()['items']], ['Corn'])
+
+
+class PlannerPageWriteTests(TestCase):
+    """The planner page works through the same main/planner.py as the API."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='cook', password='pw12345!')
+        self.client.force_login(self.user)
+
+    def add(self, **data):
+        return self.client.post(reverse('meal-plan-add'), {'date': '2026-10-26', **data})
+
+    def layout(self):
+        return [(e.date.isoformat(), e.slot, e.custom_text) for e in MealPlan.objects.order_by('date', 'slot')]
+
+    def test_add_replaces_a_filled_slot_and_respects_the_cap(self):
+        self.add(slot='1', custom_text='Old')
+        self.add(slot='1', custom_text='New')
+        self.assertEqual(self.layout(), [('2026-10-26', 1, 'New')])
+        for _ in range(5):
+            self.assertEqual(self.add(slot='new', custom_text='x').status_code, 200)
+        self.assertEqual(self.add(slot='new', custom_text='x').status_code, 400)
+
+    def test_drag_swaps_or_moves(self):
+        self.add(slot='1', custom_text='One')
+        self.add(slot='1', custom_text='Two', date='2026-10-27')
+        one = MealPlan.objects.get(custom_text='One')
+        move = lambda **data: self.client.post(reverse('meal-plan-move'), {'source_id': one.pk, **data})
+        self.assertEqual(move(target_date='2026-10-27', target_slot='1').status_code, 200)
+        self.assertEqual(self.layout(), [('2026-10-26', 1, 'Two'), ('2026-10-27', 1, 'One')])
+        self.assertEqual(move(target_date='2026-10-26', target_slot='new').status_code, 200)
+        self.assertEqual(self.layout(), [('2026-10-26', 1, 'Two'), ('2026-10-26', 2, 'One')])
+
+
+class TagCaseTests(TestCase):
+
+    def test_web_pages_reuse_a_tag_whatever_its_case(self):
+        self.client.force_login(User.objects.create_user(username='cook', password='pw12345!'))
+        thai = Tag.objects.create(label='cuisine', value='thai')
+        recipe = Recipe.objects.create(name='Pho')
+        self.client.post(reverse('update-tags', args=[recipe.pk]), {'tags': 'Cuisine:Thai'})
+        self.assertEqual(list(recipe.tags.all()), [thai])
+        self.client.post(reverse('recipe-update', args=[recipe.pk]), {
+            'name': 'Pho', 'ingredients': 'noodles', 'instructions': 'boil', 'tags_input': 'CUISINE:thai'})
+        self.assertEqual(list(recipe.tags.all()), [thai])
+        self.assertEqual(Tag.objects.count(), 1)
+
+
+class RecipeDeletePageTests(TestCase):
+
+    def test_only_a_post_deletes(self):
+        self.client.force_login(User.objects.create_user(username='cook', password='pw12345!'))
+        recipe = Recipe.objects.create(name='Pho')
+        confirm = reverse('recipe-delete-confirm', args=[recipe.pk])
+        self.assertContains(self.client.get(reverse('recipe-delete', args=[recipe.pk])), f'action="{confirm}"')
+        self.assertEqual(self.client.get(confirm).status_code, 405)
+        self.assertTrue(Recipe.objects.exists())
+        self.assertRedirects(self.client.post(confirm), reverse('recipes'))
+        self.assertFalse(Recipe.objects.exists())
+
+
 class ApiSessionUiTests(ApiTestCase):
 
     def setUp(self):
@@ -2698,9 +3057,11 @@ class ApiReferenceTests(ApiTestCase):
         for pattern in api_urls.urlpatterns:
             if pattern.name in ('api-schema', 'api-docs'):
                 continue
-            path = '/api/v1/' + str(pattern.pattern).split('<')[0]
-            with self.subTest(endpoint=path):
-                self.assertIn(path, page)
+            path = '/api/v1/' + str(pattern.pattern).replace('<int:pk>', '<em>id</em>')
+            for method in ('get', 'post', 'put', 'patch', 'delete'):
+                if hasattr(pattern.callback.view_class, method):
+                    with self.subTest(endpoint=path, method=method):
+                        self.assertIn(f'{method.upper()}</span>{path}</div>', page)
         for key in recipe_query.SORT_KEYS:
             with self.subTest(sort=key):
                 self.assertIn(f'<code>{key}</code>', page)

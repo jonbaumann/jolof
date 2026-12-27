@@ -24,7 +24,8 @@ the code; this page explains it. Keep the two in step when an endpoint changes
     }
     .api-method { font-weight: 700; margin-right: .4rem; }
     .api-method-get { color: var(--bs-success); }
-    .api-method-post { color: var(--bs-primary); }
+    .api-method-post, .api-method-put, .api-method-patch { color: var(--bs-primary); }
+    .api-method-delete { color: var(--bs-danger); }
     .api-code-wrap { position: relative; }
     .api-code {
         background: var(--bs-tertiary-bg);
@@ -56,7 +57,7 @@ the code; this page explains it. Keep the two in step when an endpoint changes
     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
         <div>
             <h3 class="mb-1">API Reference</h3>
-            <div class="text-secondary">Read your recipes, tags and meal planner from scripts, apps and AI agents.</div>
+            <div class="text-secondary">Read and change your recipes and meal planner from scripts, apps and AI agents.</div>
         </div>
         <div class="d-flex gap-2">
             <a href="{% url 'api-docs' %}" class="btn btn-outline-secondary btn-sm" target="_blank" rel="noopener"
@@ -82,9 +83,18 @@ the code; this page explains it. Keep the two in step when an endpoint changes
                 <a class="api-toc-sub" href="#recipes-paging">Paging</a>
                 <a class="api-toc-sub" href="#recipes-examples">Examples</a>
                 <a class="api-toc-sub" href="#recipe-detail">One recipe</a>
+                <a class="api-toc-sub" href="#recipe-add">Add</a>
+                <a class="api-toc-sub" href="#recipe-edit">Change</a>
+                <a class="api-toc-sub" href="#recipe-delete">Delete</a>
+                <a class="api-toc-sub" href="#recipe-import">Read from a web page</a>
+                <a class="api-toc-sub" href="#recipe-favorite">Favorites</a>
                 <a href="#tags">Tags</a>
                 <a href="#meal-plan">Meal plan</a>
+                <a class="api-toc-sub" href="#meal-plan-add">Plan a meal</a>
+                <a class="api-toc-sub" href="#meal-plan-move">Move a meal</a>
+                <a class="api-toc-sub" href="#meal-plan-remove">Remove a meal</a>
                 <a href="#workspace">Workspace &amp; freezer</a>
+                <a class="api-toc-sub" href="#workspace-write">Add and remove</a>
                 <a href="#agents">Tips for AI agents</a>
             </div>
         </nav>
@@ -99,8 +109,8 @@ the code; this page explains it. Keep the two in step when an endpoint changes
                     each request. Your role currently gives you:
                 </p>
                 <ul>
-                    <li>Recipes and tags: {% if can_api_recipes %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %}</li>
-                    <li>Meal planner, workspace and freezer: {% if can_api_mealplan %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %}</li>
+                    <li>Recipes and tags: read {% if can_api_recipes %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %} write {% if can_api_recipes_write %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %}</li>
+                    <li>Meal planner, workspace and freezer: read {% if can_api_mealplan %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %} write {% if can_api_mealplan_write %}<span class="badge text-bg-success">yes</span>{% else %}<span class="badge text-bg-secondary">no</span>{% endif %}</li>
                 </ul>
 
                 <div class="api-code-label">1. Log in and keep the token</div>
@@ -191,7 +201,7 @@ the code; this page explains it. Keep the two in step when an endpoint changes
 
             <section id="conventions">
                 <h4>Responses &amp; errors</h4>
-                <p>Every error has the same shape. <code>fields</code> appears when a parameter was wrong, and says which:</p>
+                <p>Every error has the same shape. <code>fields</code> appears when a parameter or field was wrong, and says which; <code>details</code> appears on some conflicts, with what you need to resolve them:</p>
 {% verbatim %}<div class="api-code-wrap"><pre class="api-code">{
   "error": {
     "code": "invalid",
@@ -203,10 +213,12 @@ the code; this page explains it. Keep the two in step when an endpoint changes
                     <table class="table table-sm mb-0">
                         <thead><tr><th>Status</th><th>Typical code</th><th>Meaning</th></tr></thead>
                         <tbody>
-                            <tr><td>400</td><td><code>invalid</code></td><td>A bad parameter.</td></tr>
+                            <tr><td>400</td><td><code>invalid</code></td><td>A bad parameter or field.</td></tr>
                             <tr><td>401</td><td><code>not_authenticated</code>, <code>invalid_token</code>, <code>session_expired</code></td><td>No token, a bad one, or one that has stopped working. Log in again.</td></tr>
                             <tr><td>403</td><td><code>permission_denied</code></td><td>Your role doesn't include this endpoint.</td></tr>
-                            <tr><td>404</td><td><code>not_found</code></td><td>No such recipe, or a page past the end.</td></tr>
+                            <tr><td>404</td><td><code>not_found</code></td><td>No such recipe or entry, or a page past the end.</td></tr>
+                            <tr><td>405</td><td><code>method_not_allowed</code></td><td>This endpoint doesn't take that method.</td></tr>
+                            <tr><td>409</td><td><code>recipe_in_use</code>, <code>recipe_changed</code>, <code>slot_taken</code>, <code>day_full</code></td><td>The request clashes with what's there now. Nothing was changed.</td></tr>
                             <tr><td>429</td><td><code>throttled</code></td><td>Too many login attempts.</td></tr>
                         </tbody>
                     </table>
@@ -358,6 +370,85 @@ the code; this page explains it. Keep the two in step when an endpoint changes
   "created_at": "2026-03-02T18:21:04Z",
   "updated_at": "2026-09-14T12:00:51Z"
 }</pre></div>{% endverbatim %}
+
+                <h5 id="recipe-add">Add a recipe</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-recipe-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-post">POST</span>/api/v1/recipes/</div>
+                <p>Answers <code>201</code> with the new recipe in full. <code>name</code>, <code>ingredients</code> and <code>instructions</code> are required.</p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X POST '{{ api_base }}recipes/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Shakshuka", "ingredients": "4 eggs\n1 can tomatoes", "instructions": "1. Simmer the tomatoes.\n2. Poach the eggs.", "rating": 5, "vegetarian": true, "tags": ["course:breakfast"]}'</pre></div>
+                <div class="table-responsive">
+                    <table class="table table-sm">
+                        <thead><tr><th>Field</th><th>Value</th></tr></thead>
+                        <tbody>
+                            <tr><td><code>name</code></td><td>Up to 100 characters.</td></tr>
+                            <tr><td><code>ingredients</code>, <code>instructions</code></td><td>Text; one line per ingredient or step.</td></tr>
+                            <tr><td><code>description</code>, <code>notes</code></td><td>Text.</td></tr>
+                            <tr><td><code>source_url</code></td><td>Where the recipe came from: a full http or https address.</td></tr>
+                            <tr><td><code>rating</code>, <code>complexity</code>,<br><code>effort</code>, <code>health</code></td><td>1 to 5, or <code>null</code> for unrated.</td></tr>
+                            <tr><td><code>vegetarian</code>, <code>vegan</code>,<br><code>gluten_free</code>, <code>dairy_free</code></td><td><code>true</code> or <code>false</code> (the default).</td></tr>
+                            <tr><td><code>tags</code></td><td>The complete list, as <code>"label:value"</code> strings. New tags are created; capitals don't matter when matching existing ones.</td></tr>
+                            <tr><td><code>image_from_url</code></td><td>The web address of a picture, at least 200 by 200 pixels, for Jolof to download and keep. <code>null</code> removes the current one.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p class="small text-secondary">Any other field is refused, including ones that can only be read, such as <code>is_public</code>.</p>
+
+                <h5 id="recipe-edit">Change a recipe</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-recipe-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-patch">PATCH</span>/api/v1/recipes/<em>id</em>/</div>
+                <p>Send only the fields to change, from the table above. Answers with the updated recipe in full. It also takes:</p>
+                <ul>
+                    <li><code>add_tags</code> and <code>remove_tags</code> change some tags and keep the rest, where <code>tags</code> replaces them all.</li>
+                    <li><code>expected_updated_at</code> is the <code>updated_at</code> you last read. If someone has edited the recipe since,
+                        nothing is saved and the answer is <code>409</code> with code <code>recipe_changed</code>.</li>
+                </ul>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X PATCH '{{ api_base }}recipes/31/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"rating": 4, "add_tags": ["season:winter"], "expected_updated_at": "2026-09-14T12:00:51.123456Z"}'</pre></div>
+
+                <h5 id="recipe-delete">Delete a recipe</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-recipe-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-delete">DELETE</span>/api/v1/recipes/<em>id</em>/</div>
+                <p>
+                    Deletes it for good and answers <code>204</code>. This also takes the recipe out of every household's
+                    meal plan (past days included), workspace and freezer, so if it's in any of them the answer is
+                    <code>409</code> with the counts. Add <code>?force=true</code> to delete it anyway.
+                </p>
+{% verbatim %}<div class="api-code-wrap"><pre class="api-code">{
+  "error": {
+    "code": "recipe_in_use",
+    "message": "This recipe is in a meal plan, workspace or freezer, ...",
+    "details": {"used_in": {"meal_plans": 3, "workspaces": 1, "freezers": 0}}
+  }
+}</pre></div>{% endverbatim %}
+
+                <h5 id="recipe-import">Read a recipe from a web page</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-recipe-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-post">POST</span>/api/v1/recipes/import/</div>
+                <p>
+                    Reads the page and answers with a draft. <strong>Nothing is saved</strong>: check it, fix anything the page
+                    got wrong, then send it to <code>POST recipes/</code> as it is. Whatever couldn't be found is empty.
+                </p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X POST '{{ api_base }}recipes/import/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"url": "https://example.com/shakshuka"}'</pre></div>
+{% verbatim %}<div class="api-code-wrap"><pre class="api-code">{
+  "name": "Shakshuka",
+  "description": "Eggs poached in spiced tomato.",
+  "ingredients": "4 eggs\n1 can tomatoes",
+  "instructions": "1. Simmer the tomatoes.\n\n2. Poach the eggs.",
+  "source_url": "https://example.com/shakshuka",
+  "image_from_url": "https://example.com/shakshuka.jpg"
+}</pre></div>{% endverbatim %}
+
+                <h5 id="recipe-favorite">Favorites</h5>
+                <p class="small text-secondary">Needs only the <span class="badge text-bg-secondary">api-recipe-read</span> permission, since favorites are yours alone.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-put">PUT</span>/api/v1/recipes/<em>id</em>/favorite/</div>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-delete">DELETE</span>/api/v1/recipes/<em>id</em>/favorite/</div>
+                <p>Add a recipe to your favorites, or take it out. Both answer <code>204</code>, and repeating them is harmless.</p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X PUT '{{ api_base }}recipes/31/favorite/' -H "Authorization: Bearer $TOKEN"</pre></div>
             </section>
 
             <section id="tags">
@@ -411,6 +502,46 @@ the code; this page explains it. Keep the two in step when an endpoint changes
                     <code>recipe</code> is <code>null</code> for a custom-text entry, and <code>name</code> is then the
                     text. <code>slot</code> is the entry's position within its day, from 1.
                 </p>
+
+                <h5 id="meal-plan-add">Plan a meal</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-mealplan-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-post">POST</span>/api/v1/meal-plan/</div>
+                <p>
+                    Send a <code>date</code> and either a <code>recipe_id</code> or a <code>custom_text</code> (up to 200 characters).
+                    The meal goes at the end of the day unless you give a <code>slot</code>. Answers <code>201</code> with the entry.
+                </p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X POST '{{ api_base }}meal-plan/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"date": "2026-10-28", "recipe_id": 12}'</pre></div>
+                <ul>
+                    <li>If the <code>slot</code> you give is filled, the answer is <code>409</code> with code <code>slot_taken</code>,
+                        and <code>details.entry</code> says what's there. Send <code>"replace": true</code> to overwrite it, which answers <code>200</code>.</li>
+                    <li>A day holds up to {{ max_meal_slots }} meals. Adding to a full one is a <code>409</code> with code <code>day_full</code>.</li>
+                </ul>
+
+                <h5 id="meal-plan-move">Move a meal</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-mealplan-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-patch">PATCH</span>/api/v1/meal-plan/<em>id</em>/</div>
+                <p>
+                    Send a new <code>date</code>, a new <code>slot</code>, or both. A date alone puts the meal at the end of that day.
+                    A filled slot is a <code>409</code> (<code>slot_taken</code>) unless you send <code>"swap": true</code>, which trades
+                    the two meals' places. Entries keep their ids when they move.
+                </p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X PATCH '{{ api_base }}meal-plan/51/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"date": "2026-10-27", "slot": 1, "swap": true}'</pre></div>
+{% verbatim %}<div class="api-code-wrap"><pre class="api-code">{
+  "entry": {"id": 51, "date": "2026-10-27", "slot": 1, "name": "Jollof Rice",
+            "recipe": {"id": 12, "name": "Jollof Rice", "slug": "jollof-rice"}, "custom_text": ""},
+  "swapped_with": {"id": 52, "date": "2026-10-26", "slot": 1, "name": "Leftovers",
+                   "recipe": null, "custom_text": "Leftovers"}
+}</pre></div>{% endverbatim %}
+                <p><code>swapped_with</code> is <code>null</code> when the slot was free.</p>
+
+                <h5 id="meal-plan-remove">Remove a meal</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-mealplan-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-delete">DELETE</span>/api/v1/meal-plan/<em>id</em>/</div>
+                <p class="mb-0">Takes it off the plan and answers <code>204</code>. The recipe itself isn't touched.</p>
             </section>
 
             <section id="workspace">
@@ -428,6 +559,21 @@ the code; this page explains it. Keep the two in step when an endpoint changes
     {"id": 7, "name": "Corn", "recipe": null, "custom_text": "Corn", "created_at": "2026-10-20T18:02:11Z"}
   ]
 }</pre></div>{% endverbatim %}
+
+                <h5 id="workspace-write">Add and remove</h5>
+                <p class="small text-secondary">Needs the <span class="badge text-bg-secondary">api-mealplan-read-write</span> permission.</p>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-post">POST</span>/api/v1/workspace/</div>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-post">POST</span>/api/v1/freezer/</div>
+                <p>
+                    Send either a <code>recipe_id</code> or a <code>custom_text</code> (up to 200 characters). Answers <code>201</code>
+                    with the item, or <code>200</code> with the existing one if that recipe is already there.
+                </p>
+                <div class="api-code-wrap"><pre class="api-code">curl -s -X POST '{{ api_base }}freezer/' -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"custom_text": "Corn"}'</pre></div>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-delete">DELETE</span>/api/v1/workspace/<em>id</em>/</div>
+                <div class="api-endpoint mb-2"><span class="api-method api-method-delete">DELETE</span>/api/v1/freezer/<em>id</em>/</div>
+                <p class="mb-0">Use the item's own <code>id</code>, not the recipe's. Answers <code>204</code>.</p>
             </section>
 
             <section id="agents">
@@ -441,6 +587,9 @@ the code; this page explains it. Keep the two in step when an endpoint changes
                     <li>Call <code>tags/</code> to learn which labels and values exist before filtering on them.</li>
                     <li>Pass a <code>client_name</code> when logging in, so the session is easy to spot and revoke on your Profile page.</li>
                     <li>On a <code>401</code>, log in again and retry once.</li>
+                    <li>On a <code>409</code>, check with the person before sending <code>force</code>, <code>replace</code> or
+                        <code>swap</code>: each one changes something that's already there, and deleting can't be undone.</li>
+                    <li>Look for an existing recipe with <code>q</code> before adding one, and send <code>expected_updated_at</code> when editing.</li>
                 </ul>
             </section>
 

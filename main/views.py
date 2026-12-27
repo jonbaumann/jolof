@@ -3,6 +3,8 @@ from django.conf import settings
 from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, HouseholdForm, PreferencesForm, RoleForm, UserAddForm, UserEditForm, UserProfileEditForm, RecipeForm, CSVUploadForm, CSVImportForm, CSVExportForm, URLScrapeFormBatch
 from . import audit, csv_export, csv_fields, csv_import, planner, recipe_query, safe_fetch
 from .recipe_query import build_recipe_search_q
+from .scraping import clean_instructions, extract_and_download_image, scrape_recipe_url
+from .tags import get_or_create_tag
 from . import permissions as perms
 from .permissions import require
 from django.contrib import messages
@@ -14,22 +16,17 @@ from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
 from django.http import HttpResponse, JsonResponse, Http404
 from django.urls import reverse
 from django.db import connection
-from django.db.models import Q, Max, Count
+from django.db.models import Q, Count
 from django.db.models.functions import Lower
-from django.core.files.uploadedfile import InMemoryUploadedFile
 from django.core.files.base import ContentFile
 
 from main.models import ApiSession, ApiSettings, AuditLog, AuditSettings, Recipe, RecipeSlugHistory, Role, Tag, MealPlan, MealPlanGroup, WorkspaceItem, FreezerItem, UserProfile, Favorite
 from django.core.cache import cache
 from django.utils import timezone
 from bs4 import BeautifulSoup
-from io import BytesIO
-from PIL import Image
 
-import os
 import base64
 import hashlib
-import json
 import logging
 import secrets
 import time
@@ -82,6 +79,9 @@ def api_reference(request):
         'idle_timeout_minutes': ApiSettings.load().idle_timeout_minutes,
         'can_api_recipes': perms.API_RECIPE_READ in my_permissions,
         'can_api_mealplan': perms.API_MEALPLAN_READ in my_permissions,
+        'can_api_recipes_write': perms.API_RECIPE_READ_WRITE in my_permissions,
+        'can_api_mealplan_write': perms.API_MEALPLAN_READ_WRITE in my_permissions,
+        'max_meal_slots': planner.MAX_MEAL_SLOTS,
     })
 
 
@@ -344,32 +344,6 @@ def recipe_add(request):
             }
 
         return render(request, 'main/recipe_add.html', context)
-    
-SCRAPE_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-}
-
-
-def scrape_recipe_url(url):
-    """Fetches a recipe page and returns (recipe_data, image_file). The image
-    is None when the page has no suitable one. Network errors are left to
-    the caller as requests.RequestException."""
-    response = safe_fetch.get(url, headers=SCRAPE_HEADERS, timeout=10)
-    response.raise_for_status()
-    soup = BeautifulSoup(response.content, 'html.parser')
-
-    # Try to find JSON-LD structured data (common for recipes)
-    recipe_data = extract_recipe_json_ld(soup)
-
-    # If JSON-LD not found, try fallback scraping (html)
-    if not recipe_data:
-        recipe_data = extract_recipe_fallback(soup)
-
-    # Add the source URL
-    recipe_data['url'] = url
-
-    image_file = extract_and_download_image(soup, url, SCRAPE_HEADERS)
-    return recipe_data, image_file
 
 
 @require(perms.RECIPE_READ_WRITE)
@@ -563,229 +537,9 @@ def get_progress(request, task_id):
         'progress': progress
     })
 
-def extract_recipe_json_ld(soup):
-    scripts = soup.find_all('script', type='application/ld+json')
-    for script in scripts:
-        try:
-            data = json.loads(script.string)
-            
-            # Handle both single objects and arrays
-            if isinstance(data, list):
-                data = next((item for item in data if item.get('@type') == 'Recipe'), None)
-            elif isinstance(data, dict) and data.get('@type') != 'Recipe':
-                # Check if Recipe is nested in @graph
-                if '@graph' in data:
-                    data = next((item for item in data['@graph'] if item.get('@type') == 'Recipe'), None)
-                else:
-                    continue
-            
-            if data and data.get('@type') == 'Recipe':
-                recipe_data = {
-                    'name': data.get('name', ''),
-                    'description': data.get('description', ''),
-                }
-                
-                # Extract ingredients
-                ingredients = data.get('recipeIngredient', [])
-                if ingredients:
-                    recipe_data['ingredients'] = '\n'.join(ingredients)
-                
-                # Extract instructions
-                instructions = data.get('recipeInstructions', [])
-                if instructions:
-                    if isinstance(instructions, list):
-                        inst_text = []
-                        for i, step in enumerate(instructions, 1):
-                            if isinstance(step, dict):
-                                inst_text.append(f"{i}. {step.get('text', '')}")
-                            else:
-                                inst_text.append(f"{i}. {step}")
-                        recipe_data['instructions'] = '\n'.join(inst_text)
-                    else:
-                        recipe_data['instructions'] = instructions
-                
-                return recipe_data
-        # except (json.JSONDecodeError, KeyError, ValueError):
-        except:
-            continue
-            
-    return None
-
-def extract_recipe_fallback(soup):
-    recipe_data = {}
-    # Try to find title
-    title = soup.find('h1')
-    if title:
-        recipe_data['name'] = title.get_text(strip=True)
-    
-    # Try to find description/summary
-    desc = soup.find('meta', {'name': 'description'})
-    if desc:
-        recipe_data['description'] = desc.get('content', '')
-    
-    # Try to find ingredients (common class names)
-    ingredients_container = soup.find(['ul', 'div'], class_=lambda x: x and any(
-        term in x.lower() for term in ['ingredient', 'ingredients',]
-    ))
-    if ingredients_container:
-        ingredients = []
-        for item in ingredients_container.find_all(['li', 'p']):
-            text = item.get_text(strip=True)
-            if text:
-                ingredients.append(text)
-        if ingredients:
-            recipe_data['ingredients'] = '\n'.join(ingredients)
-    
-    # Try to find instructions
-    instructions_container = soup.find(['ol', 'div'], class_=lambda x: x and any(
-        term in x.lower() for term in ['instruction', 'directions', 'steps', 'method']
-    ))
-    if instructions_container:
-        instructions = []
-        for i, item in enumerate(instructions_container.find_all(['li', 'p']), 1):
-            text = item.get_text(strip=True)
-            if text:
-                instructions.append(f"{i}. {text}")
-        if instructions:
-            recipe_data['instructions'] = '\n'.join(instructions)
-    
-    return recipe_data
-
-def extract_and_download_image(soup, base_url, headers):
-    """
-    Extract and download the first large image from a recipe page.
-    Returns an InMemoryUploadedFile suitable for Django forms, or None if no suitable image found.
-    """
-    image_url = find_recipe_image(soup, base_url)
-
-    if not image_url:
-        return None
-    
-    try:
-        # Download the image
-        img_response = safe_fetch.get(image_url, headers=headers, timeout=10)
-        img_response.raise_for_status()
-        
-        # Open with PIL to validate and get format
-        img = Image.open(BytesIO(img_response.content))
-        
-        # Filter out small images (likely icons or logos)
-        if img.width < 200 or img.height < 200:
-            return None
-        
-        # Convert to RGB if necessary (for PNG with transparency, etc.)
-        if img.mode in ('RGBA', 'LA', 'P'):
-            background = Image.new('RGB', img.size, (255, 255, 255))
-            if img.mode == 'P':
-                img = img.convert('RGBA')
-            background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
-            img = background
-        
-        # Save to BytesIO
-        output = BytesIO()
-        img_format = img.format if img.format in ['JPEG', 'PNG', 'WEBP'] else 'JPEG'
-        img.save(output, format=img_format, quality=85)
-        output.seek(0)
-        
-        # Get filename from URL or use default
-        filename = os.path.basename(image_url.split('?')[0])
-        if not filename or '.' not in filename:
-            filename = f'recipe_image.{img_format.lower()}'
-        
-        # Create InMemoryUploadedFile
-        return InMemoryUploadedFile(
-            output,
-            'ImageField',
-            filename,
-            f'image/{img_format.lower()}',
-            output.getbuffer().nbytes,
-            None
-        )
-    
-    except Exception as e:
-        logger.warning("Couldn't download image %s: %s", image_url, e)
-        return None
-
-
-def find_recipe_image(soup, base_url):
-    """
-    Find the main recipe image URL from the page.
-    Tries multiple strategies to find the best image.
-    """
-    from urllib.parse import urljoin
-    
-    # Strategy 1: Check JSON-LD structured data
-    scripts = soup.find_all('script', type='application/ld+json')
-    for script in scripts:
-        try:
-            data = json.loads(script.string)
-            
-            if isinstance(data, list):
-                data = next((item for item in data if item.get('@type') == 'Recipe'), None)
-            elif isinstance(data, dict):
-                if '@graph' in data:
-                    data = next((item for item in data['@graph'] if item.get('@type') == 'Recipe'), None)
-            
-            if data and data.get('@type') == 'Recipe':
-                image = data.get('image')
-                if image:
-                    if isinstance(image, str):
-                        return urljoin(base_url, image)
-                    elif isinstance(image, dict):
-                        return urljoin(base_url, image.get('url', ''))
-                    elif isinstance(image, list) and len(image) > 0:
-                        img = image[0]
-                        if isinstance(img, str):
-                            return urljoin(base_url, img)
-                        elif isinstance(img, dict):
-                            return urljoin(base_url, img.get('url', ''))
-        except:
-            continue
-    
-    # Strategy 2: Look for og:image meta tag
-
-    og_image = soup.find('meta', property='og:image')
-    if og_image and og_image.get('content'):
-        return urljoin(base_url, og_image['content'])
-    
-    # Strategy 3: Find the first large image in the content
-    # Look for images with recipe-related classes first
-    priority_images = soup.find_all('img', class_=lambda x: x and any(
-        term in x.lower() for term in ['recipe', 'featured', 'hero', 'main']
-    ))
-    
-    for img in priority_images:
-        src = img.get('src') or img.get('data-src') or img.get('data-lazy-src')
-        if src:
-            return urljoin(base_url, src)
-    
-    # Strategy 4: Find any large image (check width/height attributes)
-    all_images = soup.find_all('img')
-    for img in all_images:
-        width = img.get('width')
-        height = img.get('height')
-        
-        # Try to find images with dimensions specified
-        if width and height:
-            try:
-                if int(width) >= 300 and int(height) >= 300:
-                    src = img.get('src') or img.get('data-src') or img.get('data-lazy-src')
-                    if src:
-                        return urljoin(base_url, src)
-            except (ValueError, TypeError):
-                pass
-    
-    # Strategy 5: Just get the first image with src
-    for img in all_images:
-        src = img.get('src') or img.get('data-src') or img.get('data-lazy-src')
-        if src and not any(skip in src.lower() for skip in ['icon', 'logo', 'avatar', 'sprite']):
-            return urljoin(base_url, src)
-    
-    return None
-
 @require(perms.RECIPE_READ_WRITE)
 def recipe_delete(request, pk):
-    recipe_obj = Recipe.objects.get(pk=pk)
+    recipe_obj = get_object_or_404(Recipe, pk=pk)
     context = {'name': recipe_obj.name,
                'id': recipe_obj.id,
                'slug': recipe_obj.slug,
@@ -795,7 +549,10 @@ def recipe_delete(request, pk):
 
 @require(perms.RECIPE_READ_WRITE)
 def recipe_delete_confirm(request, pk):
-    recipe_obj = Recipe.objects.get(pk=pk)
+    # POST only, so following a link can't delete a recipe.
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    recipe_obj = get_object_or_404(Recipe, pk=pk)
     recipe_obj.delete()
     messages.success(request, 'Recipe deleted.')
     return redirect('recipes')
@@ -1236,11 +993,7 @@ def update_tags(request, recipe_id):
                 label = label.strip()
                 value = value.strip()
                 if label and value:
-                    tag, created = Tag.objects.get_or_create(
-                        label = label,
-                        value = value
-                    )
-                    tag_objects.append(tag)
+                    tag_objects.append(get_or_create_tag(label, value))
                     context.update({'tag_update': 1})
                 else:
                     invalid_tags.append(each_tag)
@@ -1248,6 +1001,9 @@ def update_tags(request, recipe_id):
                 invalid_tags.append(each_tag)
 
         recipe.tags.set(tag_objects)
+        # Tags aren't on the recipe's own row, so say it changed: API clients
+        # compare updated_at to avoid overwriting someone else's edit.
+        recipe.save(update_fields=['updated_at'])
         context.update({'invalid_tags': invalid_tags})
 
         return render(request, "partials/recipe_tags_status.html", context)
@@ -1496,26 +1252,6 @@ def tags_suggest(request):
 
     tags = Tag.objects.filter(_tag_search_q(query)).order_by(Lower('label'), Lower('value'))[:8]
     return JsonResponse([str(tag) for tag in tags], safe=False)
-
-def clean_instructions(instructions):
-    # Add extra line break between numbered steps
-    lines = instructions.split('\n')
-    result = []
-    
-    for line in lines:
-        result.append(line)
-        # Check if line starts with a number followed by . or )
-        stripped = line.lstrip()
-        if stripped and stripped[0].isdigit():
-            # Find where the number ends
-            i = 0
-            while i < len(stripped) and stripped[i].isdigit():
-                i += 1
-            # Check if the character after the number(s) is . or )
-            if i < len(stripped) and stripped[i] in '.):':
-                result.append('')  # Add extra blank line
-    
-    return '\n'.join(result)
 
 @require(perms.RECIPE_READ)
 def misc_tools(request):
@@ -1805,21 +1541,13 @@ def process_image_scrape(request):
         })
 
 
-# Maximum number of meal slots a single day can hold.
-MAX_MEAL_SLOTS = 6
-
+MAX_MEAL_SLOTS = planner.MAX_MEAL_SLOTS
 
 # Planner scoping lives in main/planner.py, shared with the API.
 _get_user_group = planner.get_user_group
 _workspace_owner_filter = planner.owner_filter
 _get_workspace_items = planner.workspace_items
 _get_freezer_items = planner.freezer_items
-
-
-def _next_slot_for_day(plan_date, mp_filter):
-    """Return the next slot number for a day (max existing slot + 1)."""
-    last = MealPlan.objects.filter(date=plan_date, **mp_filter).aggregate(m=Max('slot'))['m']
-    return (last or 0) + 1
 
 
 def _get_favorite_recipe_ids(user):
@@ -2025,33 +1753,14 @@ def meal_plan_add(request):
         else:
             return HttpResponse(status=400)
 
-        group = _get_user_group(request.user)
-        mp_filter = {'group': group} if group else {'user': request.user, 'group': None}
-
         # A non-numeric slot (e.g. "new") means "append a new slot for this day".
         try:
             slot_num = int(slot_raw)
-            is_new_slot = not MealPlan.objects.filter(date=plan_date, slot=slot_num, **mp_filter).exists()
         except (TypeError, ValueError):
-            slot_num = _next_slot_for_day(plan_date, mp_filter)
-            is_new_slot = True
+            slot_num = None
 
-        # Guard against exceeding the per-day cap when adding a brand-new slot.
-        if is_new_slot:
-            day_count = MealPlan.objects.filter(date=plan_date, **mp_filter).count()
-            if day_count >= MAX_MEAL_SLOTS:
-                return HttpResponse(status=400)
-
-        lookup = {'date': plan_date, 'slot': slot_num, 'group': group} if group else {'date': plan_date, 'slot': slot_num, 'user': request.user, 'group': None}
-
-        meal_plan, created = MealPlan.objects.get_or_create(
-            **lookup,
-            defaults={**entry, 'user': request.user}
-        )
-        if not created:
-            meal_plan.recipe = entry['recipe']
-            meal_plan.custom_text = entry['custom_text']
-            meal_plan.save()
+        # Picking a meal for a filled slot replaces what was there.
+        planner.plan_meal(request.user, plan_date, slot=slot_num, replace=True, **entry)
 
         context = _build_planner_context(request, nav_date)
         response = render(request, 'partials/meal_planner_calendar.html', context)
@@ -2092,35 +1801,18 @@ def meal_plan_move(request):
     target_date_str = request.POST.get('target_date', '')
     nav_date_str = request.POST.get('nav_date', '')
 
-    group = _get_user_group(request.user)
-    owner_filter = {'group': group} if group else {'user': request.user, 'group': None}
-
     try:
         target_date = date_class.fromisoformat(target_date_str)
-        source = get_object_or_404(MealPlan, pk=source_id, **owner_filter)
+        source = get_object_or_404(MealPlan, pk=source_id, **_workspace_owner_filter(request.user))
 
         # A non-numeric target slot (e.g. "new") means "drop into a fresh slot".
         try:
             target_slot = int(request.POST.get('target_slot'))
         except (TypeError, ValueError):
-            target_slot = _next_slot_for_day(target_date, owner_filter)
+            target_slot = None
 
-        if not (source.date == target_date and source.slot == target_slot):
-            target = MealPlan.objects.filter(
-                date=target_date, slot=target_slot, **owner_filter
-            ).first()
-            if target:
-                # Swap the contents of the two slots (keep date/slot fixed to
-                # avoid tripping the unique constraints mid-update).
-                source.recipe, target.recipe = target.recipe, source.recipe
-                source.custom_text, target.custom_text = target.custom_text, source.custom_text
-                source.save()
-                target.save()
-            else:
-                # Target empty — just relocate the source slot.
-                source.date = target_date
-                source.slot = target_slot
-                source.save()
+        # Dropping onto a filled slot swaps the two.
+        planner.move_meal(request.user, source.pk, target_date, slot=target_slot, swap=True)
 
         try:
             nav_date = date_class.fromisoformat(nav_date_str)
@@ -2139,9 +1831,7 @@ def workspace_add(request, pk):
         return HttpResponse(status=405)
 
     recipe = get_object_or_404(Recipe, pk=pk)
-    group = _get_user_group(request.user)
-    lookup = {'recipe': recipe, 'group': group} if group else {'recipe': recipe, 'user': request.user, 'group': None}
-    WorkspaceItem.objects.get_or_create(**lookup, defaults={'user': request.user})
+    planner.add_item(WorkspaceItem, request.user, recipe=recipe)
 
     if request.POST.get('source') == 'picker':
         # Added from the picker on the meal-planner page: swap the row's button
@@ -2164,8 +1854,7 @@ def workspace_add_custom(request):
     if not custom_text:
         return HttpResponse(status=400)
 
-    group = _get_user_group(request.user)
-    WorkspaceItem.objects.create(custom_text=custom_text, user=request.user, group=group)
+    planner.add_item(WorkspaceItem, request.user, custom_text=custom_text)
 
     response = render(request, 'partials/meal_planner_workspace.html', {
         'workspace_items': _get_workspace_items(request.user),
@@ -2211,9 +1900,7 @@ def freezer_add(request, pk):
         return HttpResponse(status=405)
 
     recipe = get_object_or_404(Recipe, pk=pk)
-    group = _get_user_group(request.user)
-    lookup = {'recipe': recipe, 'group': group} if group else {'recipe': recipe, 'user': request.user, 'group': None}
-    FreezerItem.objects.get_or_create(**lookup, defaults={'user': request.user})
+    planner.add_item(FreezerItem, request.user, recipe=recipe)
 
     # Reached only from the planner's freezer picker: swap the row's button to
     # "Added" and refresh the freezer strip out-of-band (keeps the tab active).
@@ -2231,8 +1918,7 @@ def freezer_add_custom(request):
     if not custom_text:
         return HttpResponse(status=400)
 
-    group = _get_user_group(request.user)
-    FreezerItem.objects.create(custom_text=custom_text, user=request.user, group=group)
+    planner.add_item(FreezerItem, request.user, custom_text=custom_text)
 
     response = render(request, 'partials/meal_planner_freezer_strip.html', {
         'freezer_items': _get_freezer_items(request.user),

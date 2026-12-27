@@ -7,7 +7,8 @@ from crispy_forms.layout import Submit
 
 from . import csv_fields, csv_import, permissions
 from . import timezones
-from .models import ApiSettings, AuditSettings, MealPlanGroup, Recipe, Role, Tag, UserProfile
+from .models import ApiSettings, AuditSettings, MealPlanGroup, Recipe, Role, UserProfile
+from .tags import get_or_create_tag
 
 
 MUST_CHANGE_HELP = "They'll be asked to pick their own password as soon as they log in."
@@ -332,11 +333,7 @@ class RecipeForm(forms.ModelForm):
                         label = label.strip()
                         value = value.strip()
                         if label and value:
-                            tag, _ = Tag.objects.get_or_create(
-                                label=label,
-                                value=value
-                            )
-                            recipe.tags.add(tag)
+                            recipe.tags.add(get_or_create_tag(label, value))
         return recipe
 
     name = forms.CharField(
