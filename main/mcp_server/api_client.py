@@ -5,7 +5,9 @@ checks, validation and conflict rules. Nothing goes over the network: the view
 is called as a function, with a request made up for it here.
 """
 import json
+from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.http import HttpRequest, QueryDict
 from mcp.server.mcpserver.exceptions import ToolError
 from rest_framework.authentication import BaseAuthentication
@@ -13,17 +15,21 @@ from rest_framework.renderers import JSONRenderer
 
 from .. import audit
 
-# What the API needs to know about the connection, to build absolute links.
-_HOST_KEYS = ('HTTP_HOST', 'SERVER_NAME', 'SERVER_PORT', 'REMOTE_ADDR', 'wsgi.url_scheme')
-
 
 class _InternalRequest(HttpRequest):
     """An API request made by this module, already tied to a user."""
 
-    def __init__(self, user, source):
+    def __init__(self, user):
         super().__init__()
         self.mcp_user = user
-        self.META = {key: source.META[key] for key in _HOST_KEYS if key in source.META}
+        # Links in answers are built from these. The MCP request's own would
+        # say http when TLS ends at a proxy.
+        site = urlsplit(settings.MCP_BASE_URL)
+        self.META = {'HTTP_HOST': site.netloc}
+        self._site_scheme = site.scheme
+
+    def _get_scheme(self):
+        return self._site_scheme
 
 
 class _InternalAuthentication(BaseAuthentication):
@@ -37,13 +43,13 @@ class _InternalAuthentication(BaseAuthentication):
         return http_request.mcp_user, None
 
 
-def get(view_class, source, params=None, **kwargs):
-    """GET an API view as `source`'s user, and return its answer as plain data.
+def get(view_class, user, params=None, **kwargs):
+    """GET an API view as `user`, and return its answer as plain data.
 
-    `source` is the MCP request. An API error becomes a ToolError, which the
-    AI app shows to the model as a failed call along with the message.
+    An API error becomes a ToolError, which the AI app shows to the model as a
+    failed call along with the message.
     """
-    request = _InternalRequest(source.user, source)
+    request = _InternalRequest(user)
     request.method = 'GET'
     query = QueryDict(mutable=True)
     for name, value in (params or {}).items():

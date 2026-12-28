@@ -3227,10 +3227,19 @@ class McpTests(ApiTestCase):
         return self.client.post('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
                                 content_type='application/json', headers=headers)
 
-    def search(self, token, version='2026-07-28', **arguments):
-        response = self.rpc('tools/call', {'name': 'search_recipes', 'arguments': arguments}, token, version)
+    def call(self, name, token, version='2026-07-28', **arguments):
+        response = self.rpc('tools/call', {'name': name, 'arguments': arguments}, token, version)
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()['result']
+
+    def search(self, token, version='2026-07-28', **arguments):
+        return self.call('search_recipes', token, version, **arguments)
+
+    def read(self, name, token, **arguments):
+        """A tool call that should work; returns its data."""
+        result = self.call(name, token, **arguments)
+        self.assertFalse(result.get('isError'), result)
+        return result['structuredContent']
 
     # --- Off by default ---
 
@@ -3304,13 +3313,58 @@ class McpTests(ApiTestCase):
         Recipe.objects.create(name='Beef stew')
         token = self.connect()['access_token']
         tools = self.rpc('tools/list', token=token).json()['result']['tools']
-        self.assertEqual([t['name'] for t in tools], ['search_recipes'])
+        self.assertEqual({t['name'] for t in tools}, {
+            'search_recipes', 'get_recipe', 'list_tags', 'get_meal_plan', 'get_workspace', 'get_freezer'})
+        self.assertTrue(all(t['annotations']['readOnlyHint'] for t in tools))
         result = self.search(token, vegan=True)
         self.assertFalse(result.get('isError'), result)
         data = result['structuredContent']
         self.assertEqual([r['name'] for r in data['results']], ['Jollof rice'])
         self.assertEqual(data['count'], 1)
         self.assertNotIn('next', data)
+
+    def test_get_recipe(self):
+        recipe = Recipe.objects.create(name='Jollof rice', ingredients='rice', instructions='Cook it.')
+        token = self.connect()['access_token']
+        # As in production, where the app itself is only ever asked over http.
+        with override_settings(MCP_BASE_URL='https://testserver'):
+            AccessToken.objects.update(resource=['https://testserver/mcp'])
+            data = self.read('get_recipe', token, recipe_id=recipe.pk)
+            missing = self.call('get_recipe', token, recipe_id=recipe.pk + 1)
+        self.assertEqual((data['ingredients'], data['instructions']), ('rice', 'Cook it.'))
+        self.assertEqual(data['web_url'], f'https://testserver{reverse("recipe-detail", args=[recipe.slug])}')
+        self.assertNotIn('image_url', data)
+        self.assertTrue(missing['isError'])
+
+    def test_list_tags(self):
+        recipe = Recipe.objects.create(name='Jollof rice')
+        recipe.tags.add(Tag.objects.create(label='cuisine', value='nigerian'))
+        Tag.objects.create(label='course', value='dessert')
+        data = self.read('list_tags', self.connect()['access_token'], query='niger')
+        self.assertEqual([(t['label'], t['value'], t['recipe_count']) for t in data['results']],
+                         [('cuisine', 'nigerian', 1)])
+
+    def test_planner_tools_show_only_the_users_own_planner(self):
+        other = self.make_user('other', permissions.system_role(permissions.READ_ONLY))
+        for user, text in ((self.user, 'Mine'), (other, 'Theirs')):
+            MealPlan.objects.create(user=user, date='2026-10-05', slot=1, custom_text=text)
+            WorkspaceItem.objects.create(user=user, custom_text=text)
+            FreezerItem.objects.create(user=user, custom_text=text)
+        token = self.connect()['access_token']
+        plan = self.read('get_meal_plan', token, start='2026-10-01', end='2026-10-07')
+        self.assertEqual([(e['date'], e['name']) for e in plan['entries']], [('2026-10-05', 'Mine')])
+        for tool in ('get_workspace', 'get_freezer'):
+            with self.subTest(tool):
+                self.assertEqual([i['name'] for i in self.read(tool, token)['items']], ['Mine'])
+
+    def test_meal_plan_dates(self):
+        token = self.connect()['access_token']
+        UserProfile.objects.filter(user=self.user).update(timezone='Pacific/Kiritimati')
+        today = timezones.today_for(self.user)
+        self.assertEqual(self.read('get_meal_plan', token)['start'], today.isoformat())
+        backwards = self.call('get_meal_plan', token, start='2026-10-07', end='2026-10-01')
+        self.assertTrue(backwards['isError'])
+        self.assertIn('before start', backwards['content'][0]['text'])
 
     def test_older_clients_work_too(self):
         Recipe.objects.create(name='Beef stew')
@@ -3329,9 +3383,13 @@ class McpTests(ApiTestCase):
         self.user.profile.role = Role.objects.create(name='Planner only', permissions=[permissions.API_MEALPLAN_READ])
         self.user.profile.save()
         self.user = User.objects.get(pk=self.user.pk)
-        result = self.search(self.connect()['access_token'])
-        self.assertTrue(result['isError'])
-        self.assertIn("role doesn't include", result['content'][0]['text'])
+        token = self.connect()['access_token']
+        self.read('get_meal_plan', token)
+        for name, arguments in (('search_recipes', {}), ('get_recipe', {'recipe_id': 1}), ('list_tags', {})):
+            with self.subTest(name):
+                result = self.call(name, token, **arguments)
+                self.assertTrue(result['isError'])
+                self.assertIn("role doesn't include", result['content'][0]['text'])
 
     # --- What isn't accepted ---
 

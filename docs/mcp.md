@@ -3,7 +3,8 @@
 Lets AI apps such as Claude use Jolof, at `<site>/mcp`. Part of the app, not a
 separate service. Off unless `MCP_BASE_URL` is set to the site's public address.
 
-One tool so far: `search_recipes`.
+Tools, all read-only so far: `search_recipes`, `get_recipe`, `list_tags`,
+`get_meal_plan`, `get_workspace` and `get_freezer`.
 
 ## How it works
 
