@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     'django_htmx',
     'rest_framework',
     'drf_spectacular',
+    'oauth2_provider',
 ]
 
 MIDDLEWARE = [
@@ -198,6 +199,45 @@ SPECTACULAR_SETTINGS = {
     'SERVE_AUTHENTICATION': ['rest_framework.authentication.SessionAuthentication'],
     'SERVE_PERMISSIONS': ['main.api.permissions.HasAnyApiPermission'],
     'SWAGGER_UI_SETTINGS': {'persistAuthorization': True},
+}
+
+# MCP server (main/mcp_server/). The site's public address, with no path, such as
+# https://recipes.example.com. Blank turns the MCP server off.
+MCP_BASE_URL = config('MCP_BASE_URL', default='').rstrip('/')
+
+# django-oauth-toolkit, used only to log in to the MCP server. Addresses come
+# from MCP_BASE_URL rather than the request, which doesn't know about the TLS
+# in front of it.
+OAUTH2_PROVIDER = {
+    'OIDC_ISS_ENDPOINT': MCP_BASE_URL,  # Just the issuer's address: OpenID Connect itself is off.
+    'OAUTH2_PROTECTED_RESOURCE_IDENTIFIER': f'{MCP_BASE_URL}/mcp',
+    'OAUTH2_PROTECTED_RESOURCE_NAME': 'Jolof',
+    'OAUTH2_VALIDATOR_CLASS': 'main.mcp_server.oauth.JolofOAuth2Validator',
+    'SCOPES': {'jolof': 'Use Jolof as you'},
+    'OAUTH2_RESPONSE_TYPES_SUPPORTED': ['code'],
+    'OAUTH2_GRANT_TYPES_SUPPORTED': ['authorization_code', 'refresh_token'],
+    'OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED': ['none'],
+    'ACCESS_TOKEN_EXPIRE_SECONDS': 60 * 60,
+    # Counted from when the last access token ran out, so this is an idle timeout.
+    'REFRESH_TOKEN_EXPIRE_SECONDS': 30 * 24 * 60 * 60,
+    # A refresh token works once. Seeing it again means it was copied, so the
+    # whole connection ends.
+    'REFRESH_TOKEN_REUSE_PROTECTION': True,
+    # Apps identify themselves by the address of a document describing them,
+    # which we fetch. Only from these hosts, so strangers can't aim the fetch.
+    'CIMD_ENABLED': True,
+    'CIMD_REGISTRATION_PERMISSION_CLASSES': ['oauth2_provider.cimd.HostAllowlistCIMDPermission'],
+    'CIMD_ALLOWED_HOSTS': ['claude.ai'],
+    # Claude Code listens on whichever local port is free.
+    'ALLOW_LOCALHOST_LOOPBACK': True,
+    # The current OAuth security advice (RFC 9700), including storing only
+    # hashes of tokens. Off by default in the toolkit until 4.0.
+    'COMPLIANT_BCP_RFC9700_IMPLICIT_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PASSWORD_GRANT': True,
+    'COMPLIANT_BCP_RFC9700_PKCE_METHOD': True,
+    'COMPLIANT_BCP_RFC9700_ACCESS_TOKEN_TRANSPORT': True,
+    'COMPLIANT_BCP_RFC9700_AUTHZ_RESPONSE_ISS': True,
+    'COMPLIANT_BCP_RFC9700_TOKEN_STORAGE': True,
 }
 
 LOGIN_URL = '/login'

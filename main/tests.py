@@ -1,11 +1,13 @@
+import base64
 import datetime
+import hashlib
 import os
 import shutil
 import tempfile
 from datetime import date as date_class, timedelta
 from io import BytesIO
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -15,6 +17,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from oauth2_provider.models import AccessToken, RefreshToken
 from PIL import Image
 
 from main import audit, permissions, recipe_query, safe_fetch, timezones, views
@@ -3151,3 +3154,249 @@ class SafeFetchTests(TestCase):
         with self.resolve_to('127.0.0.1'):
             response = self.client.get(reverse('recipe-add-url'), {'url': 'http://localhost:8000/admin/'})
         self.assertContains(response, 'private or local address')
+
+
+_MCP_SITE = 'http://testserver'
+_MCP_CLIENT_ID = 'https://claude.ai/oauth/test-client'
+_MCP_REDIRECT = 'http://localhost:4321/callback'
+
+
+class FakeMetadataFetcher:
+    """Stands in for fetching the document an app identifies itself with."""
+
+    def fetch(self, client_id):
+        return {'client_id': client_id, 'client_name': 'Test App', 'redirect_uris': ['http://localhost/callback'],
+                'grant_types': ['authorization_code', 'refresh_token'], 'token_endpoint_auth_method': 'none'}, 3600
+
+
+@override_settings(MCP_BASE_URL=_MCP_SITE, OAUTH2_PROVIDER={
+    **settings.OAUTH2_PROVIDER,
+    'OIDC_ISS_ENDPOINT': _MCP_SITE,
+    'OAUTH2_PROTECTED_RESOURCE_IDENTIFIER': f'{_MCP_SITE}/mcp',
+    'CIMD_METADATA_FETCHER': 'main.tests.FakeMetadataFetcher',
+})
+class McpTests(ApiTestCase):
+    """The MCP server, from an app's first request to a tool call."""
+
+    VERIFIER = 'v' * 64
+
+    def authorize_params(self, **changes):
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self.VERIFIER.encode()).digest()).decode().rstrip('=')
+        params = {'client_id': _MCP_CLIENT_ID, 'redirect_uri': _MCP_REDIRECT, 'response_type': 'code',
+                  'scope': 'jolof', 'state': 'xyz', 'code_challenge': challenge, 'code_challenge_method': 'S256',
+                  'resource': f'{_MCP_SITE}/mcp', **changes}
+        return {name: value for name, value in params.items() if value is not None}
+
+    def authorize(self, allow=True, **changes):
+        """Log in and answer the consent page; returns what's sent back to the app."""
+        self.client.force_login(self.user)
+        page = self.client.get('/oauth/authorize/', self.authorize_params(**changes))
+        self.assertEqual(page.status_code, 200, page.content)
+        form = {name: value for name, value in page.context['form'].initial.items() if value is not None}
+        if allow:
+            form['allow'] = 'true'
+        response = self.client.post('/oauth/authorize/', form)
+        self.assertEqual(response.status_code, 302, response.content)
+        self.client.logout()
+        self.assertTrue(response['Location'].startswith(_MCP_REDIRECT))
+        return {name: values[0] for name, values in parse_qs(urlparse(response['Location']).query).items()}
+
+    def swap(self, **data):
+        return self.client.post('/oauth/token/', {'client_id': _MCP_CLIENT_ID, **data})
+
+    def connect(self, **changes):
+        response = self.swap(grant_type='authorization_code', code=self.authorize(**changes)['code'],
+                             redirect_uri=_MCP_REDIRECT, code_verifier=self.VERIFIER)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def refresh(self, tokens):
+        return self.swap(grant_type='refresh_token', refresh_token=tokens['refresh_token'])
+
+    def rpc(self, method, params=None, token=None, version='2026-07-28'):
+        headers = {'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': version,
+                   'Mcp-Method': method}
+        params = dict(params or {})
+        if 'name' in params:
+            headers['Mcp-Name'] = params['name']
+        if version == '2026-07-28':
+            params['_meta'] = {'io.modelcontextprotocol/protocolVersion': version,
+                               'io.modelcontextprotocol/clientCapabilities': {}}
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        return self.client.post('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
+                                content_type='application/json', headers=headers)
+
+    def search(self, token, version='2026-07-28', **arguments):
+        response = self.rpc('tools/call', {'name': 'search_recipes', 'arguments': arguments}, token, version)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['result']
+
+    # --- Off by default ---
+
+    def test_everything_is_a_404_when_turned_off(self):
+        with override_settings(MCP_BASE_URL=''):
+            for path in ('/mcp', '/oauth/authorize/', '/oauth/token/', '/oauth/revoke/',
+                         '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp'):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 404)
+
+    # --- Finding the login server ---
+
+    def test_a_request_without_a_token_is_told_where_to_log_in(self):
+        response = self.rpc('tools/list')
+        self.assertEqual(response.status_code, 401)
+        url = f'{_MCP_SITE}/.well-known/oauth-protected-resource/mcp'
+        self.assertIn(f'resource_metadata="{url}"', response['WWW-Authenticate'])
+        resource = self.client.get(url).json()
+        self.assertEqual(resource['resource'], f'{_MCP_SITE}/mcp')
+        self.assertEqual(resource['authorization_servers'], [_MCP_SITE])
+        server = self.client.get('/.well-known/oauth-authorization-server').json()
+        self.assertEqual(server['issuer'], _MCP_SITE)
+        self.assertEqual(server['authorization_endpoint'], f'{_MCP_SITE}/oauth/authorize/')
+        self.assertEqual(server['token_endpoint'], f'{_MCP_SITE}/oauth/token/')
+        self.assertEqual(server['code_challenge_methods_supported'], ['S256'])
+        self.assertTrue(server['client_id_metadata_document_supported'])
+        self.assertIn('none', server['token_endpoint_auth_methods_supported'])
+
+    # --- Consent ---
+
+    def test_consent_needs_a_login_and_api_access(self):
+        response = self.client.get('/oauth/authorize/', self.authorize_params())
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response['Location'].startswith(settings.LOGIN_URL))
+        self.client.force_login(self.make_user('nobody', Role.objects.create(name='Nothing', permissions=[])))
+        self.assertEqual(self.client.get('/oauth/authorize/', self.authorize_params()).status_code, 403)
+
+    def test_consent_page_names_the_app_the_user_and_the_destination(self):
+        self.client.force_login(self.user)
+        page = self.client.get('/oauth/authorize/', self.authorize_params())
+        for text in ('Test App', 'agent', 'localhost', 'on this computer'):
+            self.assertContains(page, text)
+
+    def test_cancel_gives_the_app_nothing(self):
+        answer = self.authorize(allow=False)
+        self.assertEqual(answer['error'], 'access_denied')
+        self.assertNotIn('code', answer)
+
+    def test_unknown_hosts_and_other_redirects_are_refused(self):
+        self.client.force_login(self.user)
+        for changes in ({'client_id': 'https://evil.example/app'}, {'redirect_uri': 'https://evil.example/callback'}):
+            with self.subTest(changes):
+                response = self.client.get('/oauth/authorize/', self.authorize_params(**changes))
+                self.assertEqual(response.status_code, 400)
+                self.assertContains(response, "couldn't be connected", status_code=400, html=False)
+
+    def test_pkce_is_required(self):
+        self.client.force_login(self.user)
+        response = self.client.get('/oauth/authorize/', self.authorize_params(
+            code_challenge=None, code_challenge_method=None))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('error=invalid_request', response['Location'])
+        code = self.authorize()['code']
+        self.assertEqual(self.swap(grant_type='authorization_code', code=code, redirect_uri=_MCP_REDIRECT,
+                                   code_verifier='w' * 64).status_code, 400)
+
+    # --- Tools ---
+
+    def test_search_goes_through_the_api(self):
+        Recipe.objects.create(name='Jollof rice', description='Red', vegan=True)
+        Recipe.objects.create(name='Beef stew')
+        token = self.connect()['access_token']
+        tools = self.rpc('tools/list', token=token).json()['result']['tools']
+        self.assertEqual([t['name'] for t in tools], ['search_recipes'])
+        result = self.search(token, vegan=True)
+        self.assertFalse(result.get('isError'), result)
+        data = result['structuredContent']
+        self.assertEqual([r['name'] for r in data['results']], ['Jollof rice'])
+        self.assertEqual(data['count'], 1)
+        self.assertNotIn('next', data)
+
+    def test_older_clients_work_too(self):
+        Recipe.objects.create(name='Beef stew')
+        token = self.connect()['access_token']
+        hello = self.rpc('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                        'clientInfo': {'name': 't', 'version': '1'}}, token, '2025-11-25')
+        self.assertEqual(hello.json()['result']['protocolVersion'], '2025-11-25')
+        self.assertEqual(self.search(token, '2025-11-25', query='beef')['structuredContent']['count'], 1)
+
+    def test_api_errors_reach_the_model(self):
+        result = self.search(self.connect()['access_token'], tags=['nonsense'])
+        self.assertTrue(result['isError'])
+        self.assertIn('label:value', result['content'][0]['text'])
+
+    def test_each_tool_needs_its_own_api_permission(self):
+        self.user.profile.role = Role.objects.create(name='Planner only', permissions=[permissions.API_MEALPLAN_READ])
+        self.user.profile.save()
+        self.user = User.objects.get(pk=self.user.pk)
+        result = self.search(self.connect()['access_token'])
+        self.assertTrue(result['isError'])
+        self.assertIn("role doesn't include", result['content'][0]['text'])
+
+    # --- What isn't accepted ---
+
+    def test_browser_and_api_logins_are_not_accepted(self):
+        api_token = self.token_for()
+        self.assertEqual(self.rpc('tools/list', token=api_token).status_code, 401)
+        self.client.force_login(self.user)
+        self.assertEqual(self.rpc('tools/list').status_code, 401)
+        self.client.logout()
+        self.assertEqual(self.get('/api/v1/recipes/', token=self.connect()['access_token']).status_code, 401)
+
+    def test_tokens_for_another_site_or_none_are_refused(self):
+        for resource in ('https://other.example/mcp', None):
+            with self.subTest(resource):
+                token = self.connect(resource=resource)['access_token']
+                self.assertEqual(self.rpc('tools/list', token=token).status_code, 401)
+
+    def test_only_hashes_of_tokens_are_stored(self):
+        tokens = self.connect()
+        for model, name in ((AccessToken, 'access_token'), (RefreshToken, 'refresh_token')):
+            row = model.objects.get()
+            self.assertEqual(row.token, '')
+            self.assertEqual(row.token_checksum, hashlib.sha256(tokens[name].encode()).hexdigest())
+
+    # --- How a connection ends ---
+
+    def test_refreshing_swaps_both_tokens(self):
+        first = self.connect()
+        second = self.refresh(first).json()
+        self.assertEqual(self.rpc('tools/list', token=first['access_token']).status_code, 401)
+        self.assertEqual(self.rpc('tools/list', token=second['access_token']).status_code, 200)
+
+    def test_a_reused_refresh_token_ends_the_connection(self):
+        first = self.connect()
+        second = self.refresh(first).json()
+        self.assertEqual(self.refresh(first).status_code, 400)
+        self.assertEqual(self.rpc('tools/list', token=second['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(second).status_code, 400)
+
+    def test_expiry(self):
+        tokens = self.connect()
+        AccessToken.objects.update(expires=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=31))
+        self.assertEqual(self.refresh(tokens).json()['error'], 'invalid_grant')
+
+    def test_changing_the_password_ends_connections(self):
+        tokens = self.connect()
+        self.user.set_password('different1!')
+        self.user.save()
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
+
+    def test_other_account_edits_do_not(self):
+        tokens = self.connect()
+        self.user.first_name = 'Ada'
+        self.user.save()
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 200)
+
+    def test_deactivated_users_and_lost_api_access_are_shut_out(self):
+        tokens = self.connect()
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
+        User.objects.filter(pk=self.user.pk).update(is_active=True)
+        UserProfile.objects.filter(user=self.user).update(role=Role.objects.create(name='Nothing', permissions=[]))
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 403)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
