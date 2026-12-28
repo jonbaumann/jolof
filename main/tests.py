@@ -1,6 +1,7 @@
 import base64
 import datetime
 import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -14,13 +15,14 @@ from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from oauth2_provider.models import AccessToken, RefreshToken
+from bs4 import BeautifulSoup
 from PIL import Image
 
-from main import audit, permissions, recipe_query, safe_fetch, timezones, views
+from main import audit, permissions, recipe_query, safe_fetch, scraping, timezones, views
 from main.api import authentication as api_auth
 from main.forms import URLScrapeFormBatch
 from main.models import (
@@ -1610,6 +1612,47 @@ class AddFromUrlTests(TestCase):
         result = views.cache.get('result_task_test')
         self.assertEqual(result['failure'], ['https://c.example/bad'])
         self.assertEqual(len(result['success']), 2)
+
+
+class RecipeJsonLdTests(SimpleTestCase):
+    """Reading a recipe from the structured data in a page."""
+
+    def extract(self, **recipe):
+        data = json.dumps({'@type': 'Recipe', 'name': 'Curry', **recipe})
+        return scraping.extract_recipe_json_ld(
+            BeautifulSoup(f'<script type="application/ld+json">{data}</script>', 'html.parser'))
+
+    def test_steps_come_out_as_one_numbered_list_whatever_their_shape(self):
+        step = {'@type': 'HowToStep', 'text': 'Chop.'}
+        for name, instructions in {
+            'strings': ['Chop.', 'Fry.'],
+            'steps': [step, {'@type': 'HowToStep', 'text': 'Fry.'}],
+            'a list in a list': [['Chop.', 'Fry.']],
+            'a list as the text': [{'@type': 'HowToStep', 'text': ['Chop.', 'Fry.']}],
+            'sections': [{'@type': 'HowToSection', 'name': 'Prep', 'itemListElement': [step]},
+                         {'@type': 'HowToSection', 'name': 'Cook', 'itemListElement': ['Fry.']}],
+            'one list object': {'@type': 'ItemList', 'itemListElement': [step, 'Fry.']},
+            'only a name': [step, {'@type': 'HowToStep', 'name': 'Fry.'}],
+            'empty ones between': ['', step, {'@type': 'HowToStep', 'text': ' '}, None, [], 'Fry.'],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.extract(recipeInstructions=instructions)['instructions'], '1. Chop.\n2. Fry.')
+
+    def test_instructions_in_one_piece_are_not_numbered(self):
+        self.assertEqual(self.extract(recipeInstructions='Chop.\nFry.')['instructions'], 'Chop.\nFry.')
+
+    def test_entities_are_decoded(self):
+        recipe = self.extract(name='Mac &amp; cheese', description='It&#039;s good',
+                              recipeIngredient=['&#189; cup dal', '1&#8531;&nbsp;cup rice'],
+                              recipeInstructions=[{'text': 'Heat to 180&deg;.'}])
+        self.assertEqual(recipe, {'name': 'Mac & cheese', 'description': "It's good",
+                                  'ingredients': '½ cup dal\n1⅓ cup rice', 'instructions': '1. Heat to 180°.'})
+
+    def test_a_lone_ingredient_stays_whole(self):
+        self.assertEqual(self.extract(recipeIngredient='rice')['ingredients'], 'rice')
+
+    def test_missing_parts_are_left_out(self):
+        self.assertEqual(self.extract(description=None, recipeInstructions=[{}]), {'name': 'Curry', 'description': ''})
 
 
 class PermissionTests(TestCase):

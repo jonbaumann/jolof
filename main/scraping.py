@@ -2,6 +2,7 @@
 
 Every fetch goes through safe_fetch, which refuses private addresses.
 """
+import html
 import json
 import logging
 import os
@@ -47,6 +48,32 @@ def scrape_recipe_url(url):
     return recipe_data, extract_and_download_image(soup, url, SCRAPE_HEADERS)
 
 
+def _plain_text(value):
+    """Text from JSON-LD, where sites often leave HTML entities such as &#189; in."""
+    if not isinstance(value, str):
+        return ''
+    # &nbsp; becomes a character that looks like a space but doesn't match one.
+    return html.unescape(value).replace('\xa0', ' ').strip()
+
+
+def _flatten_text(value):
+    """Every piece of text in a JSON-LD value, in order, without the empty ones.
+
+    Sites write steps as strings, as HowToSteps, as HowToSections holding more
+    steps, and as lists of any of these inside each other.
+    """
+    if isinstance(value, list):
+        return [text for item in value for text in _flatten_text(item)]
+    if isinstance(value, dict):
+        for key in ('text', 'itemListElement', 'name'):
+            found = _flatten_text(value.get(key))
+            if found:
+                return found
+        return []
+    text = _plain_text(value)
+    return [text] if text else []
+
+
 def extract_recipe_json_ld(soup):
     scripts = soup.find_all('script', type='application/ld+json')
     for script in scripts:
@@ -65,28 +92,24 @@ def extract_recipe_json_ld(soup):
             
             if data and data.get('@type') == 'Recipe':
                 recipe_data = {
-                    'name': data.get('name', ''),
-                    'description': data.get('description', ''),
+                    'name': _plain_text(data.get('name')),
+                    'description': _plain_text(data.get('description')),
                 }
                 
                 # Extract ingredients
-                ingredients = data.get('recipeIngredient', [])
+                ingredients = _flatten_text(data.get('recipeIngredient'))
                 if ingredients:
                     recipe_data['ingredients'] = '\n'.join(ingredients)
                 
                 # Extract instructions
-                instructions = data.get('recipeInstructions', [])
-                if instructions:
-                    if isinstance(instructions, list):
-                        inst_text = []
-                        for i, step in enumerate(instructions, 1):
-                            if isinstance(step, dict):
-                                inst_text.append(f"{i}. {step.get('text', '')}")
-                            else:
-                                inst_text.append(f"{i}. {step}")
-                        recipe_data['instructions'] = '\n'.join(inst_text)
-                    else:
-                        recipe_data['instructions'] = instructions
+                instructions = data.get('recipeInstructions')
+                steps = _flatten_text(instructions)
+                if isinstance(instructions, str):
+                    # All in one piece, so there are no steps to number.
+                    recipe_data['instructions'] = '\n'.join(steps)
+                elif steps:
+                    recipe_data['instructions'] = '\n'.join(
+                        f'{i}. {step}' for i, step in enumerate(steps, 1))
                 
                 return recipe_data
         # except (json.JSONDecodeError, KeyError, ValueError):
