@@ -3175,8 +3175,8 @@ class FakeMetadataFetcher:
     'OAUTH2_PROTECTED_RESOURCE_IDENTIFIER': f'{_MCP_SITE}/mcp',
     'CIMD_METADATA_FETCHER': 'main.tests.FakeMetadataFetcher',
 })
-class McpTests(ApiTestCase):
-    """The MCP server, from an app's first request to a tool call."""
+class McpTestCase(ApiTestCase):
+    """Helpers for connecting and calling tools the way an AI app would."""
 
     VERIFIER = 'v' * 64
 
@@ -3227,19 +3227,23 @@ class McpTests(ApiTestCase):
         return self.client.post('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
                                 content_type='application/json', headers=headers)
 
-    def call(self, name, token, version='2026-07-28', **arguments):
+    def call(self, name, token, version='2026-07-28', /, **arguments):
         response = self.rpc('tools/call', {'name': name, 'arguments': arguments}, token, version)
         self.assertEqual(response.status_code, 200, response.content)
         return response.json()['result']
 
-    def search(self, token, version='2026-07-28', **arguments):
+    def search(self, token, version='2026-07-28', /, **arguments):
         return self.call('search_recipes', token, version, **arguments)
 
-    def read(self, name, token, **arguments):
+    def read(self, name, token, /, **arguments):
         """A tool call that should work; returns its data."""
         result = self.call(name, token, **arguments)
         self.assertFalse(result.get('isError'), result)
         return result['structuredContent']
+
+
+class McpTests(McpTestCase):
+    """The MCP server, from an app's first request to a tool call."""
 
     # --- Off by default ---
 
@@ -3313,9 +3317,10 @@ class McpTests(ApiTestCase):
         Recipe.objects.create(name='Beef stew')
         token = self.connect()['access_token']
         tools = self.rpc('tools/list', token=token).json()['result']['tools']
-        self.assertEqual({t['name'] for t in tools}, {
+        self.assertEqual({t['name'] for t in tools if t['annotations']['readOnlyHint']}, {
             'search_recipes', 'get_recipe', 'list_tags', 'get_meal_plan', 'get_workspace', 'get_freezer'})
-        self.assertTrue(all(t['annotations']['readOnlyHint'] for t in tools))
+        self.assertEqual({t['name'] for t in tools if t['annotations'].get('destructiveHint')}, {
+            'plan_meal', 'remove_meal', 'remove_from_workspace', 'remove_from_freezer', 'update_recipe'})
         result = self.search(token, vegan=True)
         self.assertFalse(result.get('isError'), result)
         data = result['structuredContent']
@@ -3458,3 +3463,131 @@ class McpTests(ApiTestCase):
         UserProfile.objects.filter(user=self.user).update(role=Role.objects.create(name='Nothing', permissions=[]))
         self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 403)
         self.assertEqual(self.refresh(tokens).status_code, 400)
+
+
+class McpWriteTests(McpTestCase):
+    """The tools that change things."""
+
+    def setUp(self):
+        super().setUp()
+        self.user.profile.role = Role.objects.create(name='Writer', permissions=[
+            permissions.API_RECIPE_READ_WRITE, permissions.API_MEALPLAN_READ_WRITE])
+        self.user.profile.save()
+        self.user = User.objects.get(pk=self.user.pk)
+        self.mcp_token = self.connect()['access_token']
+        self.recipe = Recipe.objects.create(name='Pho', ingredients='noodles', instructions='boil',
+                                            notes='mine', rating=3)
+
+    def ok(self, tool, /, **arguments):
+        return self.read(tool, self.mcp_token, **arguments)
+
+    def refused(self, tool, text, /, **arguments):
+        result = self.call(tool, self.mcp_token, **arguments)
+        self.assertTrue(result.get('isError'), result)
+        self.assertIn(text, result['content'][0]['text'])
+
+    def stamp(self):
+        return self.ok('get_recipe', recipe_id=self.recipe.pk)['updated_at']
+
+    # --- Planner ---
+
+    def test_plan_a_meal(self):
+        first = self.ok('plan_meal', day='2026-10-05', recipe_id=self.recipe.pk)
+        self.assertEqual((first['entry']['name'], first['entry']['date']), ('Pho', '2026-10-05'))
+        self.assertFalse(first['replaced_another_meal'])
+        slot = first['entry']['slot']
+        self.refused('plan_meal', 'already in that slot', day='2026-10-05', custom_text='Pizza', slot=slot)
+        self.assertEqual(MealPlan.objects.get().display_name, 'Pho')
+        second = self.ok('plan_meal', day='2026-10-05', custom_text='Pizza', slot=slot, replace=True)
+        self.assertTrue(second['replaced_another_meal'])
+        self.assertEqual(MealPlan.objects.get().display_name, 'Pizza')
+        self.refused('plan_meal', 'either recipe_id or custom_text', day='2026-10-05')
+
+    def test_move_and_remove_a_meal(self):
+        one = self.ok('plan_meal', day='2026-10-05', custom_text='One')['entry']
+        two = self.ok('plan_meal', day='2026-10-06', custom_text='Two')['entry']
+        self.refused('move_meal', 'swap=true', entry_id=one['id'], day='2026-10-06', slot=two['slot'])
+        moved = self.ok('move_meal', entry_id=one['id'], day='2026-10-06', slot=two['slot'], swap=True)
+        self.assertEqual((moved['entry']['date'], moved['swapped_with']['date']), ('2026-10-06', '2026-10-05'))
+        self.assertEqual(self.ok('remove_meal', entry_id=one['id']), {'removed': one['id']})
+        self.assertEqual(MealPlan.objects.get().pk, two['id'])
+
+    def test_workspace_and_freezer(self):
+        for place, model in (('workspace', WorkspaceItem), ('freezer', FreezerItem)):
+            with self.subTest(place):
+                added = self.ok(f'add_to_{place}', recipe_id=self.recipe.pk)
+                self.assertFalse(added['was_already_there'])
+                self.assertTrue(self.ok(f'add_to_{place}', recipe_id=self.recipe.pk)['was_already_there'])
+                self.ok(f'remove_from_{place}', item_id=added['item']['id'])
+                self.assertFalse(model.objects.exists())
+
+    def test_other_planners_are_out_of_reach(self):
+        other = self.make_user('other', permissions.system_role(permissions.READ_ONLY))
+        entry = MealPlan.objects.create(user=other, date='2026-10-05', slot=1, custom_text='Theirs')
+        item = FreezerItem.objects.create(user=other, custom_text='Theirs')
+        self.refused('remove_meal', '', entry_id=entry.pk)
+        self.refused('move_meal', '', entry_id=entry.pk, day='2026-10-09')
+        self.refused('remove_from_freezer', '', item_id=item.pk)
+        entry.refresh_from_db()
+        self.assertEqual(entry.date.isoformat(), '2026-10-05')
+        self.assertTrue(FreezerItem.objects.filter(pk=item.pk).exists())
+
+    # --- Recipes ---
+
+    def test_add_a_recipe(self):
+        data = self.ok('add_recipe', name='Suya', ingredients='beef', instructions='grill',
+                       tags=['cuisine:nigerian'], rating=5)
+        recipe = Recipe.objects.get(pk=data['id'])
+        self.assertEqual((recipe.name, recipe.rating, recipe.vegan, recipe.is_public), ('Suya', 5, False, False))
+        self.assertEqual(data['tags'], ['cuisine:nigerian'])
+        self.assertNotIn('image_url', data)
+        self.refused('add_recipe', 'source_url: ', name='X', ingredients='x', instructions='x',
+                     source_url='javascript:alert(1)')
+
+    def test_update_changes_only_what_is_given(self):
+        self.recipe.tags.add(Tag.objects.create(label='course', value='main'))
+        data = self.ok('update_recipe', recipe_id=self.recipe.pk, expected_updated_at=self.stamp(),
+                       name='Pho Bo', add_tags=['cuisine:thai'], clear=['rating'])
+        self.recipe.refresh_from_db()
+        self.assertEqual((self.recipe.name, self.recipe.rating, self.recipe.notes, self.recipe.ingredients),
+                         ('Pho Bo', None, 'mine', 'noodles'))
+        self.assertEqual(data['tags'], ['course:main', 'cuisine:thai'])
+
+    def test_update_needs_a_fresh_read(self):
+        stamp = self.stamp()
+        self.recipe.notes = 'edited meanwhile'
+        self.recipe.save()
+        self.refused('update_recipe', 'has changed', recipe_id=self.recipe.pk, expected_updated_at=stamp, notes='x')
+        self.refused('update_recipe', 'expected_updated_at', recipe_id=self.recipe.pk, notes='x')
+        self.refused('update_recipe', 'both set and cleared', recipe_id=self.recipe.pk,
+                     expected_updated_at=self.stamp(), notes='x', clear=['notes'])
+        self.recipe.refresh_from_db()
+        self.assertEqual(self.recipe.notes, 'edited meanwhile')
+
+    def test_favorites(self):
+        self.ok('set_favorite', recipe_id=self.recipe.pk, favorite=True)
+        self.assertEqual(Favorite.objects.get().user, self.user)
+        self.ok('set_favorite', recipe_id=self.recipe.pk, favorite=False)
+        self.assertFalse(Favorite.objects.exists())
+
+    def test_import_refuses_private_addresses(self):
+        self.refused('import_recipe', 'url: ', url='http://127.0.0.1/recipe')
+
+    def test_changes_are_credited_in_the_audit_log(self):
+        AuditLog.objects.all().delete()
+        self.ok('update_recipe', recipe_id=self.recipe.pk, expected_updated_at=self.stamp(), notes='x')
+        self.assertEqual(AuditLog.objects.get(object_type='Recipe').actor, self.user)
+
+    def test_read_only_roles_cannot_change_anything(self):
+        stamp = self.stamp()
+        UserProfile.objects.filter(user=self.user).update(role=permissions.system_role(permissions.READ_ONLY))
+        for tool, arguments in {
+            'plan_meal': {'day': '2026-10-05', 'custom_text': 'x'}, 'move_meal': {'entry_id': 1, 'slot': 2},
+            'remove_meal': {'entry_id': 1}, 'add_to_workspace': {'custom_text': 'x'},
+            'remove_from_workspace': {'item_id': 1}, 'add_to_freezer': {'custom_text': 'x'},
+            'remove_from_freezer': {'item_id': 1}, 'import_recipe': {'url': 'https://example.com'},
+            'add_recipe': {'name': 'x', 'ingredients': 'x', 'instructions': 'x'},
+            'update_recipe': {'recipe_id': self.recipe.pk, 'expected_updated_at': stamp, 'notes': 'x'},
+        }.items():
+            with self.subTest(tool):
+                self.refused(tool, "role doesn't include", **arguments)

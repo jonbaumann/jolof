@@ -3,8 +3,24 @@
 Lets AI apps such as Claude use Jolof, at `<site>/mcp`. Part of the app, not a
 separate service. Off unless `MCP_BASE_URL` is set to the site's public address.
 
-Tools, all read-only so far: `search_recipes`, `get_recipe`, `list_tags`,
-`get_meal_plan`, `get_workspace` and `get_freezer`.
+Tools:
+
+- **Reading:** `search_recipes`, `get_recipe`, `list_tags`, `get_meal_plan`,
+  `get_workspace`, `get_freezer`.
+- **Planner:** `plan_meal`, `move_meal`, `remove_meal`, and `add_to_` /
+  `remove_from_` for `workspace` and `freezer`.
+- **Recipes:** `set_favorite`, `import_recipe`, `add_recipe`, `update_recipe`.
+
+## Rules for tools
+
+- **No deleting recipes.** Recipe text comes from other websites and could hold
+  instructions aimed at the AI, and a deleted recipe can't be brought back.
+- **Nothing is overwritten by accident.** The API's 409s reach the model as
+  errors, and it has to call again with `replace` or `swap`. `update_recipe`
+  requires the `updated_at` last read.
+- **Emptying a field is explicit**, through `clear`. A field left out is left alone.
+- **Label each tool** with `read_tool` or `write_tool(overwrites=, web=)`. Apps
+  use that to decide when to ask the user.
 
 ## How it works
 
