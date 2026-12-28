@@ -16,7 +16,7 @@ of people. Built with Django, Postgres, htmx and Bootstrap.
 - **Sharing:** public, read-only links to individual recipes.
 - **Users and roles:** in-app user management, built-in and custom roles, and
   an audit log of changes.
-- **REST API:** read-only access to recipes, tags and the planner, with an
+- **REST API:** read and change recipes and the planner, with an
   in-app reference and Swagger docs.
 - **Tools:** find duplicate recipes, manage tags, scrape missing photos.
 - Light and dark themes, and per-user time zones.

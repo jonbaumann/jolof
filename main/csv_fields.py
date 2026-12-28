@@ -13,7 +13,7 @@ from collections import namedtuple
 
 from django.utils import timezone
 
-from .models import Tag
+from .tags import get_or_create_tag
 
 
 # key:      CSV column header, and the checkbox value posted back.
@@ -133,7 +133,7 @@ def _parse_tags(raw):
 
 def _assign_tags(recipe, pairs):
     tags = [
-        Tag.objects.get_or_create(label=label, value=value)[0]
+        get_or_create_tag(label, value)
         for label, value in pairs
     ]
     # set() rather than add(): a tags column that lists two tags means the

@@ -10,6 +10,13 @@ Format rules (kept deliberately simple):
   e.g. `- Manage Tags - Added sorting and bulk tag removal.`
 - Newest version goes at the top.
 
+## 1.34.0 — REST API: read & write
+- REST API - Add, edit and delete recipes, and change the meal planner, workspace and freezer, from other apps and AI agents.
+- API Reference - Now covers every write endpoint, with examples.
+- Audit log - Changes made through the API are credited to the user whose token made them.
+- Tags - Adding a tag that differs from an existing one only by capitals now uses the existing one.
+- Delete recipe - Following a link can no longer delete a recipe; only the confirmation button can.
+
 ## 1.33.1
 - Meal Planner - "Today" now follows your preferred timezone instead of UTC.
 - REST API - The meal plan's default start date follows your preferred timezone too.

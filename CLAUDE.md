@@ -1,7 +1,7 @@
 # Jolof
 
-A Django 5.2 recipe manager and meal planner. One app, `main`, plus a read-only
-REST API in `main/api/`. Postgres for data, S3 for media and static files,
+A Django 5.2 recipe manager and meal planner. One app, `main`, plus a REST
+API in `main/api/`. Postgres for data, S3 for media and static files,
 htmx and Bootstrap 5 for the front end.
 
 ## Running things

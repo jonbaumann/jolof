@@ -14,6 +14,7 @@ from drf_spectacular.extensions import OpenApiAuthenticationExtension
 from rest_framework import exceptions
 from rest_framework.authentication import BaseAuthentication, get_authorization_header
 
+from .. import audit
 from ..models import ApiSession, ApiSettings
 
 TOKEN_PREFIX = 'jlf_'
@@ -95,6 +96,9 @@ class SessionTokenAuthentication(BaseAuthentication):
         if now - session.last_used_at >= TOUCH_INTERVAL:
             ApiSession.objects.filter(pk=session.pk).update(last_used_at=now)
             session.last_used_at = now
+        # AuditActorMiddleware only knows the browser session's user, so credit
+        # the token's instead. The middleware resets it after the response.
+        audit.set_actor(user)
         return user, session
 
     def authenticate_header(self, request):

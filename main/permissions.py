@@ -64,12 +64,12 @@ PERMISSIONS = (
                'Read recipes and tags through the API.'),
     Permission(API_RECIPE_READ_WRITE, 'API: recipes read & write',
                'Add, edit and delete recipes through the API.',
-               implies=(API_RECIPE_READ,), future=True),
+               implies=(API_RECIPE_READ,)),
     Permission(API_MEALPLAN_READ, 'API: meal planner read',
                'Read the meal planner, workspace and freezer through the API.'),
     Permission(API_MEALPLAN_READ_WRITE, 'API: meal planner read & write',
-               'Change the meal planner through the API.',
-               implies=(API_MEALPLAN_READ,), future=True),
+               'Change the meal planner, workspace and freezer through the API.',
+               implies=(API_MEALPLAN_READ,)),
 )
 
 PERMISSIONS_BY_CODE = {p.code: p for p in PERMISSIONS}

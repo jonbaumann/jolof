@@ -2,19 +2,32 @@
 
     {"error": {"code": "not_found", "message": "Not found."}}
 
-with "fields" added for validation errors: {field: [messages]}.
+with "fields" added for validation errors: {field: [messages]}, and "details"
+for conflicts, holding whatever the client needs to decide what to do next.
 """
 from django.core.exceptions import PermissionDenied
 from django.http import Http404
-from rest_framework import exceptions
+from rest_framework import exceptions, status
 from rest_framework.views import exception_handler as drf_exception_handler
 
 
-def api_error(code, message, fields=None):
+def api_error(code, message, fields=None, details=None):
     error = {'code': code, 'message': message}
     if fields:
         error['fields'] = fields
+    if details:
+        error['details'] = details
     return {'error': error}
+
+
+class Conflict(exceptions.APIException):
+    """409: a well-formed request that clashes with what's there now."""
+
+    status_code = status.HTTP_409_CONFLICT
+
+    def __init__(self, code, message, **details):
+        super().__init__(message, code)
+        self.details = details
 
 
 def exception_handler(exc, context):
@@ -43,5 +56,6 @@ def exception_handler(exc, context):
 
     detail = getattr(exc, 'detail', None)
     code = getattr(detail, 'code', None) or getattr(exc, 'default_code', 'error')
-    response.data = api_error(code, str(detail) if detail is not None else str(exc))
+    response.data = api_error(code, str(detail) if detail is not None else str(exc),
+                              details=getattr(exc, 'details', None))
     return response
