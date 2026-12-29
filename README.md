@@ -18,6 +18,8 @@ of people. Built with Django, Postgres, htmx and Bootstrap.
   an audit log of changes.
 - **REST API:** read and change recipes and the planner, with an
   in-app reference and Swagger docs.
+- **MCP server:** connect AI agents such as Claude, which can then search and
+  edit recipes and plan meals within what your role allows.
 - **Tools:** find duplicate recipes, manage tags, scrape missing photos.
 - Light and dark themes, and per-user time zones.
 
@@ -44,6 +46,7 @@ project root when present. Copy `.env.example` to `.env` and fill it in.
 | `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` | Postgres connection. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_S3_REGION_NAME` | S3 credentials and region. |
 | `AWS_MEDIA_BUCKET_NAME`, `AWS_STATIC_BUCKET_NAME` | The two buckets. |
+| `MCP_BASE_URL` | Optional. The site's public address, such as `https://recipes.example.com`, to offer the MCP server. |
 
 Write values without quotes. Docker's `--env-file` keeps quotes as part of the
 value.
@@ -105,6 +108,10 @@ What's left to you, depending on your setup:
   ```
 
   `python manage.py check --deploy` lists anything still missing.
+- **MCP server (optional).** Set `MCP_BASE_URL`, then turn it on in Platform
+  Settings. The proxy must pass `/mcp`, `/oauth/` and
+  `/.well-known/oauth-*` through to the app; a rule for certificate renewals
+  that covers all of `/.well-known/` would get in the way.
 - **One app process.** Background jobs (URL and CSV imports, the duplicate
   finder) run in threads and keep their progress in memory, so run a single
   gunicorn worker with several threads, as the `Dockerfile` does. More workers
@@ -123,6 +130,7 @@ What's left to you, depending on your setup:
 
 - [docs/api.md](docs/api.md): the REST API.
 - [docs/households.md](docs/households.md): shared planners.
+- [docs/mcp.md](docs/mcp.md): the MCP server for AI agents.
 - [deployment/DEPLOY.md](deployment/DEPLOY.md): the example deploy script.
 - [CHANGELOG.md](CHANGELOG.md): release notes, also shown in the app's What's
   New popup.

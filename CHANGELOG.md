@@ -10,6 +10,12 @@ Format rules (kept deliberately simple):
   e.g. `- Manage Tags - Added sorting and bulk tag removal.`
 - Newest version goes at the top.
 
+## 1.35.0 — MCP Server
+- MCP Server - Connect AI agents such as Claude to search and edit recipes and plan meals for you, within what your role allows.
+- Connected Agents - See and disconnect the agents using your account on your Profile, or everyone's on Platform Settings.
+- Platform Settings - Turn the MCP server on or off, and set how long an unused agent stays connected.
+- Import from URL - Fixed steps that were saved as one jumbled line, and fractions such as ½ that were saved as codes.
+
 ## 1.34.0 — REST API: read & write
 - REST API - Add, edit and delete recipes, and change the meal planner, workspace and freezer, from other apps and AI agents.
 - API Reference - Now covers every write endpoint, with examples.
