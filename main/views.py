@@ -1,8 +1,9 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.conf import settings
-from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, HouseholdForm, PreferencesForm, RoleForm, UserAddForm, UserEditForm, UserProfileEditForm, RecipeForm, CSVUploadForm, CSVImportForm, CSVExportForm, URLScrapeFormBatch
+from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, HouseholdForm, McpSettingsForm, McpTimeoutForm, PreferencesForm, RoleForm, UserAddForm, UserEditForm, UserProfileEditForm, RecipeForm, CSVUploadForm, CSVImportForm, CSVExportForm, URLScrapeFormBatch
 from . import audit, csv_export, csv_fields, csv_import, planner, recipe_query, safe_fetch
 from .recipe_query import build_recipe_search_q
+from .mcp_server import connections as mcp_connections
 from .scraping import clean_instructions, extract_and_download_image, scrape_recipe_url
 from .tags import get_or_create_tag
 from . import permissions as perms
@@ -20,7 +21,7 @@ from django.db.models import Q, Count
 from django.db.models.functions import Lower
 from django.core.files.base import ContentFile
 
-from main.models import ApiSession, ApiSettings, AuditLog, AuditSettings, Recipe, RecipeSlugHistory, Role, Tag, MealPlan, MealPlanGroup, WorkspaceItem, FreezerItem, UserProfile, Favorite
+from main.models import ApiSession, ApiSettings, AuditLog, AuditSettings, McpSettings, Recipe, RecipeSlugHistory, Role, Tag, MealPlan, MealPlanGroup, WorkspaceItem, FreezerItem, UserProfile, Favorite
 from django.core.cache import cache
 from django.utils import timezone
 from bs4 import BeautifulSoup
@@ -49,6 +50,9 @@ def profile(request):
         'profile_household': profile_obj.household,
         'has_api_access': perms.has_any_api_perm(request.user),
         **_api_sessions_context(request, own=True),
+        'mcp_on': mcp_connections.is_on(),
+        'mcp_address': mcp_connections.address(),
+        **_mcp_connections_context(request, own=True),
         'app_version': settings.VERSION,
     })
 
@@ -68,6 +72,24 @@ def _api_sessions_context(request, own):
         'api_sessions_own': own,
         'api_session_revoke_url': 'profile-api-session-revoke' if own else 'api-session-revoke',
     }
+
+
+def _mcp_connections_context(request, own):
+    """The connected agents for the Profile page (yours) or Platform Settings (everyone's)."""
+    return {
+        'mcp_connections': mcp_connections.active(request.user if own else None),
+        'mcp_connections_own': own,
+        'mcp_disconnect_url': 'profile-mcp-disconnect' if own else 'mcp-disconnect',
+    }
+
+
+@login_required
+def profile_mcp_disconnect(request, pk):
+    """Disconnect one of your own agents."""
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    mcp_connections.disconnect(pk, user=request.user)
+    return render(request, 'partials/mcp_connections.html', _mcp_connections_context(request, own=True))
 
 
 @require(perms.ANY_API)
@@ -2332,6 +2354,10 @@ def platform_settings(request):
         'api_settings_form': ApiSettingsForm(instance=ApiSettings.load()),
         'recipe_count': Recipe.objects.count(),
         **_api_sessions_context(request, own=False),
+        'mcp_settings_form': McpSettingsForm(instance=McpSettings.load()),
+        'mcp_timeout_form': McpTimeoutForm(instance=McpSettings.load()),
+        'mcp_address': mcp_connections.address(),
+        **_mcp_connections_context(request, own=False),
     })
 
 
@@ -2349,6 +2375,34 @@ def api_settings(request):
             'api_settings_saved': True,
         })
     return render(request, 'partials/api_settings_form.html', context)
+
+
+@require(perms.PLATFORM_ADMIN)
+def mcp_settings(request):
+    """Turn the MCP server on or off, or change its idle timeout: each has its own form."""
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    which = 'mcp_timeout' if 'idle_timeout_days' in request.POST else 'mcp_settings'
+    context = {
+        'mcp_settings_form': McpSettingsForm(instance=McpSettings.load()),
+        'mcp_timeout_form': McpTimeoutForm(instance=McpSettings.load()),
+        'mcp_address': mcp_connections.address(),
+    }
+    form = type(context[f'{which}_form'])(request.POST, instance=McpSettings.load())
+    if form.is_valid():
+        form.save()
+        context[f'{which}_saved'] = True
+    context[f'{which}_form'] = form
+    return render(request, 'partials/mcp_settings_form.html', context)
+
+
+@require(perms.PLATFORM_ADMIN)
+def mcp_disconnect(request, pk):
+    """Disconnect anyone's agent."""
+    if request.method != 'POST':
+        return HttpResponse(status=405)
+    mcp_connections.disconnect(pk)
+    return render(request, 'partials/mcp_connections.html', _mcp_connections_context(request, own=False))
 
 
 @require(perms.PLATFORM_ADMIN)

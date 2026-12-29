@@ -1,7 +1,8 @@
-# Jolof MCP server (prototype)
+# Jolof MCP server
 
-Lets AI apps such as Claude use Jolof, at `<site>/mcp`. Part of the app, not a
-separate service. Off unless `MCP_BASE_URL` is set to the site's public address.
+Lets AI agents such as Claude use Jolof, at `<site>/mcp`. Part of the app, not a
+separate service. Off until `MCP_BASE_URL` is set to the site's public address and
+the switch in Platform Settings is on.
 
 Tools:
 
@@ -29,8 +30,9 @@ Tools:
 - **Logging in is OAuth**, with Jolof as its own login server, using
   django-oauth-toolkit. The user logs in on Jolof's own page and clicks Allow.
 - **Access needs an API permission.** The role is checked on every request.
-- **Tokens:** access tokens last an hour. A connection ends after 30 days
-  unused, when the password changes, when the account is deactivated, or when a
+- **Tokens:** access tokens last an hour. A connection ends after going
+  unused for the idle timeout (Platform Settings, 30 days by default), when it's disconnected (Profile, or Platform Settings for anyone's),
+  when the password changes, when the account is deactivated, or when a
   refresh token is used twice. Only hashes are stored.
 - **Which apps can connect:** those identified by a document on a host in
   `CIMD_ALLOWED_HOSTS`, currently only `claude.ai`. Open registration is off.
@@ -44,6 +46,7 @@ Tools:
 | `main/mcp_server/tools.py` | The tools. |
 | `main/mcp_server/api_client.py` | Calls API views in-process. |
 | `main/mcp_server/oauth.py` | Who may connect, and what ends a connection. |
+| `main/mcp_server/connections.py` | The on/off check, and listing and ending connections. |
 | `main/mcp_server/views.py`, `urls.py` | The endpoint, and the OAuth addresses. |
 | `main/templates/oauth2_provider/authorize.html` | The consent page. |
 | `OAUTH2_PROVIDER` in `jolof/settings/base.py` | OAuth settings. |
@@ -52,6 +55,7 @@ Tools:
 
     python manage.py migrate
     MCP_BASE_URL=http://localhost:8000 python manage.py runserver
+    # Turn on Platform Settings > MCP Server, then:
     claude mcp add --transport http jolof http://localhost:8000/mcp
 
 Then run `/mcp` in Claude Code to log in.

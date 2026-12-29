@@ -218,8 +218,9 @@ OAUTH2_PROVIDER = {
     'OAUTH2_GRANT_TYPES_SUPPORTED': ['authorization_code', 'refresh_token'],
     'OAUTH2_TOKEN_ENDPOINT_AUTH_METHODS_SUPPORTED': ['none'],
     'ACCESS_TOKEN_EXPIRE_SECONDS': 60 * 60,
-    # Counted from when the last access token ran out, so this is an idle timeout.
-    'REFRESH_TOKEN_EXPIRE_SECONDS': 30 * 24 * 60 * 60,
+    # Only a ceiling, matching McpSettings.MAX_IDLE_DAYS. The timeout that counts is
+    # in Platform Settings, and JolofOAuth2Validator enforces it.
+    'REFRESH_TOKEN_EXPIRE_SECONDS': 365 * 24 * 60 * 60,
     # A refresh token works once. Seeing it again means it was copied, so the
     # whole connection ends.
     'REFRESH_TOKEN_REUSE_PROTECTION': True,

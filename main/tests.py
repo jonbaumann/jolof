@@ -32,6 +32,7 @@ from main.models import (
     AuditSettings,
     Favorite,
     FreezerItem,
+    McpSettings,
     MealPlan,
     MealPlanGroup,
     Recipe,
@@ -1667,6 +1668,7 @@ class PermissionTests(TestCase):
         'password-change', 'password-change-done',
         'whats-new-dismiss',             # your own popup state
         'profile-api-session-revoke',    # your own API sessions
+        'profile-mcp-disconnect',        # your own connected agents
         'get-progress',                  # polls a task the user already started
     }
 
@@ -3219,9 +3221,13 @@ class FakeMetadataFetcher:
     'CIMD_METADATA_FETCHER': 'main.tests.FakeMetadataFetcher',
 })
 class McpTestCase(ApiTestCase):
-    """Helpers for connecting and calling tools the way an AI app would."""
+    """Helpers for connecting and calling tools the way an AI agent would."""
 
     VERIFIER = 'v' * 64
+
+    def setUp(self):
+        super().setUp()
+        McpSettings(enabled=True).save()
 
     def authorize_params(self, **changes):
         challenge = base64.urlsafe_b64encode(hashlib.sha256(self.VERIFIER.encode()).digest()).decode().rstrip('=')
@@ -3291,11 +3297,14 @@ class McpTests(McpTestCase):
     # --- Off by default ---
 
     def test_everything_is_a_404_when_turned_off(self):
-        with override_settings(MCP_BASE_URL=''):
+        for site, switch in (('', True), (_MCP_SITE, False)):
+            McpSettings(enabled=switch).save()
             for path in ('/mcp', '/oauth/authorize/', '/oauth/token/', '/oauth/revoke/',
                          '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp'):
-                with self.subTest(path=path):
+                with self.subTest(path=path, site=site), override_settings(MCP_BASE_URL=site):
                     self.assertEqual(self.client.get(path).status_code, 404)
+        McpSettings.objects.all().delete()
+        self.assertFalse(McpSettings.load().enabled)
 
     # --- Finding the login server ---
 
@@ -3634,3 +3643,96 @@ class McpWriteTests(McpTestCase):
         }.items():
             with self.subTest(tool):
                 self.refused(tool, "role doesn't include", **arguments)
+
+
+class McpSettingsUiTests(McpTestCase):
+    """The switch in Platform Settings, and the lists of connected agents."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user('boss', permissions.system_role(permissions.ADMINISTRATOR))
+        self.tokens = self.connect()
+
+    def works(self, tokens):
+        return self.rpc('tools/list', token=tokens['access_token']).status_code == 200
+
+    def live(self):
+        return RefreshToken.objects.get(user=self.user, revoked=None)
+
+    def test_switch(self):
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(reverse('platform-settings')), f'{_MCP_SITE}/mcp')
+        self.assertContains(self.client.post(reverse('mcp-settings'), {}), 'Saved.')
+        self.assertFalse(McpSettings.load().enabled)
+        self.assertFalse(self.works(self.tokens))
+        self.assertTrue(AuditLog.objects.filter(object_type='MCP settings', actor=self.admin).exists())
+        self.client.post(reverse('mcp-settings'), {'enabled': 'on'})
+        self.assertTrue(self.works(self.tokens))
+
+    def test_idle_timeout_applies_to_agents_already_connected(self):
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=10))
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.post(reverse('mcp-settings'), {'idle_timeout_days': 9}), 'Saved.')
+        self.assertTrue(McpSettings.load().enabled)
+        self.assertEqual(self.refresh(self.tokens).json()['error'], 'invalid_grant')
+        self.client.post(reverse('mcp-settings'), {'idle_timeout_days': 60})
+        self.assertEqual(self.refresh(self.tokens).status_code, 200)
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get('/oauth/authorize/', self.authorize_params()), 'unused for 60 days')
+
+    def test_idle_timeout_limits(self):
+        self.client.force_login(self.admin)
+        for days in (0, 366, ''):
+            with self.subTest(days=days):
+                self.assertNotContains(self.client.post(reverse('mcp-settings'), {'idle_timeout_days': days}), 'Saved.')
+        self.assertEqual(McpSettings.load().idle_timeout_days, 30)
+        self.assertGreaterEqual(settings.OAUTH2_PROVIDER['REFRESH_TOKEN_EXPIRE_SECONDS'],
+                                McpSettings.MAX_IDLE_DAYS * 24 * 60 * 60)
+
+    def test_without_an_address_there_is_no_switch(self):
+        self.client.force_login(self.admin)
+        with override_settings(MCP_BASE_URL=''):
+            response = self.client.get(reverse('platform-settings'))
+        self.assertContains(response, 'MCP_BASE_URL')
+        self.assertNotContains(response, reverse('mcp-settings'))
+
+    def test_only_platform_admins_reach_the_settings(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.post(reverse('mcp-settings'), {}).status_code, 403)
+        self.assertEqual(self.client.post(reverse('mcp-disconnect', args=[self.live().pk])).status_code, 403)
+        self.assertTrue(McpSettings.load().enabled)
+
+    def test_profile_lists_and_disconnects_only_your_own(self):
+        url = reverse('profile-mcp-disconnect', args=[self.live().pk])
+        self.client.force_login(self.admin)
+        self.assertNotContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertEqual(self.client.post(url).status_code, 404)
+        self.assertTrue(self.works(self.tokens))
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertContains(self.client.post(url), 'No connected agents.')
+        self.assertFalse(self.works(self.tokens))
+        self.assertEqual(self.refresh(self.tokens).status_code, 400)
+
+    def test_admins_can_disconnect_anyone(self):
+        other = self.connect()  # The same person's second connection, which should survive.
+        first = RefreshToken.objects.order_by('pk').first()
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(reverse('platform-settings')), 'Test App', count=2)
+        self.assertContains(self.client.post(reverse('mcp-disconnect', args=[first.pk])), 'Test App', count=1)
+        self.assertFalse(self.works(self.tokens))
+        self.assertTrue(self.works(other))
+
+    def test_a_connection_is_one_row_and_an_old_page_can_still_end_it(self):
+        old = self.live().pk
+        newer = self.refresh(self.tokens).json()
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse('profile')), 'Test App', count=1)
+        self.client.post(reverse('profile-mcp-disconnect', args=[old]))
+        self.assertFalse(self.works(newer))
+
+    def test_expired_connections_are_cleared_away(self):
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=31))
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertFalse(RefreshToken.objects.exists())

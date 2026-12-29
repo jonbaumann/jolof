@@ -596,6 +596,47 @@ class ApiSettings(models.Model):
         return "API settings"
 
 
+class McpSettings(models.Model):
+    """Singleton row holding whether the MCP server is on, and how long an idle
+    connection lasts.
+
+    The server also needs settings.MCP_BASE_URL; see main/mcp_server/connections.py.
+    As with ApiSettings, the timeout is read on each use, so changing it applies to
+    agents already connected.
+    """
+
+    MAX_IDLE_DAYS = 365
+
+    class Meta:
+        db_table = "mcp_settings"
+        verbose_name_plural = "MCP settings"
+
+    enabled = models.BooleanField(default=False)
+    idle_timeout_days = models.PositiveIntegerField(
+        default=30,
+        validators=[MinValueValidator(1), MaxValueValidator(MAX_IDLE_DAYS)],
+        help_text="Days an agent can go unused before it has to be allowed again.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @classmethod
+    def load(cls):
+        settings_obj, _ = cls.objects.get_or_create(pk=1)
+        return settings_obj
+
+    def save(self, *args, **kwargs):
+        # There is only ever one row, whatever anyone tries to save.
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @property
+    def idle_timeout(self):
+        return timedelta(days=self.idle_timeout_days)
+
+    def __str__(self):
+        return "MCP settings"
+
+
 class ApiSession(models.Model):
     """A session token handed out by the API's login endpoint.
 

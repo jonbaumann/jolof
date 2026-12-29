@@ -61,14 +61,14 @@ PERMISSIONS = (
     Permission(PLATFORM_ADMIN, 'Platform admin',
                'Change platform settings such as audit log retention, and delete every recipe at once.'),
     Permission(API_RECIPE_READ, 'API: recipes read',
-               'Read recipes and tags through the API.'),
+               'Read recipes and tags through the API and connected agents.'),
     Permission(API_RECIPE_READ_WRITE, 'API: recipes read & write',
-               'Add, edit and delete recipes through the API.',
+               'Add, edit and delete recipes through the API and connected agents.',
                implies=(API_RECIPE_READ,)),
     Permission(API_MEALPLAN_READ, 'API: meal planner read',
-               'Read the meal planner, workspace and freezer through the API.'),
+               'Read the meal planner, workspace and freezer through the API and connected agents.'),
     Permission(API_MEALPLAN_READ_WRITE, 'API: meal planner read & write',
-               'Change the meal planner, workspace and freezer through the API.',
+               'Change the meal planner, workspace and freezer through the API and connected agents.',
                implies=(API_MEALPLAN_READ,)),
 )
 

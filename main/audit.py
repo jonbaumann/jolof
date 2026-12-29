@@ -39,6 +39,7 @@ from .models import (
     AuditSettings,
     Favorite,
     FreezerItem,
+    McpSettings,
     MealPlan,
     MealPlanGroup,
     Recipe,
@@ -227,6 +228,7 @@ REGISTRY = {
     ),
     AuditSettings: Tracked('Audit settings', ('retention_days',)),
     ApiSettings: Tracked('API settings', ('idle_timeout_minutes',)),
+    McpSettings: Tracked('MCP settings', ('enabled', 'idle_timeout_days')),
     Role: Tracked('Role', ('name', 'description', 'permissions')),
     UserProfile: Tracked('User profile', ('role', 'household')),
 }

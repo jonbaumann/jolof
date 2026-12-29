@@ -1,17 +1,18 @@
-{% extends 'main/base.html' %}{% block title %}Connect an app{% endblock %}
+{% extends 'main/base.html' %}{% block title %}Connect an agent{% endblock %}
 {% block content %}
 <div class="mx-auto my-4" style="max-width: 520px;">
   {% if error %}
-  <h1 class="h3">That app couldn't be connected</h1>
+  <h1 class="h3">That agent couldn't be connected</h1>
   <p>{{ error.description|default:error.error }}</p>
   {% else %}
-  <h1 class="h3">Let {{ application.name|default:"this app" }} use Jolof as you?</h1>
-  <p>You're logged in as <strong>{{ request.user.username }}</strong>. The app will be able to do what
-    your role allows through the API, until you change your password or it goes unused for 30 days.</p>
+  <h1 class="h3">Let {{ application.name|default:"this agent" }} use Jolof as you?</h1>
+  <p>You're logged in as <strong>{{ request.user.username }}</strong>. The agent will be able to do what
+    your role allows through the API, until you disconnect it on your
+    <a href="{% url 'profile' %}">Profile page</a>, change your password, or it goes unused for {{ idle_days }} day{{ idle_days|pluralize }}.</p>
   <p>You'll be sent back to <strong>{{ redirect_host }}</strong>{% if redirects_to_this_computer %}, which is
     an app on this computer{% endif %}.</p>
   {% if redirects_to_this_computer %}
-  <div class="alert alert-warning">Only allow this if you just started connecting an app yourself.</div>
+  <div class="alert alert-warning">Only allow this if you just started connecting an agent yourself.</div>
   {% endif %}
   <form method="post">
     {% csrf_token %}

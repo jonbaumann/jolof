@@ -12,6 +12,8 @@ from oauth2_provider.oauth2_validators import OAuth2Validator
 from oauth2_provider.views import AuthorizationView
 
 from .. import permissions as perms
+from ..models import McpSettings
+from . import connections
 
 SCOPE = 'jolof'
 
@@ -22,21 +24,24 @@ def may_connect(user):
 
 
 class JolofOAuth2Validator(OAuth2Validator):
-    """Won't renew a connection for someone who could no longer make one."""
+    """Won't renew a connection that's gone unused too long, or for someone who
+    could no longer make one."""
 
     def validate_refresh_token(self, refresh_token, client, request, *args, **kwargs):
         return (super().validate_refresh_token(refresh_token, client, request, *args, **kwargs)
+                and not connections.is_idle(request.refresh_token_instance)
                 and may_connect(request.user))
 
 
 class ConsentView(AuthorizationView):
-    """The "let this app use Jolof as you?" page."""
+    """The "let this agent use Jolof as you?" page."""
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        # Shown to the user, because the app's name is only what it calls itself.
+        # Shown to the user, because the agent's name is only what it calls itself.
         host = urlparse(self.oauth2_data.get('redirect_uri') or '').hostname
         context['redirect_host'] = host
+        context['idle_days'] = McpSettings.load().idle_timeout_days
         context['redirects_to_this_computer'] = host in ('localhost', '127.0.0.1', '::1')
         return context
 
@@ -55,7 +60,7 @@ def user_for_token(token, resource):
 
 def disconnect_all(user):
     """End every connection the user has made."""
-    # Refresh tokens first: they're what an app would get new access tokens with.
+    # Refresh tokens first: they're what an agent would get new access tokens with.
     for model in (get_refresh_token_model(), get_access_token_model(), get_grant_model()):
         model.objects.filter(user=user).delete()
 

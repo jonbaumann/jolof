@@ -62,7 +62,7 @@ def _error_message(error):
 def call(method, view_class, user, params=None, body=None, **kwargs):
     """Call an API view as `user`. Returns (its answer as plain data, the status).
 
-    An API error becomes a ToolError, which the AI app shows to the model as a
+    An API error becomes a ToolError, which the agent shows to the model as a
     failed call along with the message.
     """
     request = _InternalRequest(user, method, body)

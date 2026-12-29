@@ -1,1 +1,1 @@
-"""The MCP server: how AI apps such as Claude use Jolof. See docs/mcp.md."""
+"""The MCP server: how AI agents such as Claude use Jolof. See docs/mcp.md."""

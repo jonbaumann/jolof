@@ -1,4 +1,4 @@
-"""The tools an AI app can call. Docstrings and descriptions are what the model reads."""
+"""The tools an AI agent can call. Docstrings and descriptions are what the model reads."""
 from datetime import date
 from typing import Annotated, Any, Literal
 

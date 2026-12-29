@@ -54,4 +54,15 @@
   </div>
 </div>
 {% endif %}
+{% if mcp_connections or mcp_on and has_api_access %}
+<div class="card mx-auto mt-4" style="max-width: 640px;">
+  <div class="card-body p-4">
+    <h5 class="card-title">Connected Agents</h5>
+    <p class="text-secondary small">AI agents, such as Claude, that you've allowed to use Jolof as you. Changing your
+      password disconnects them all.{% if mcp_on and has_api_access %} To connect one, give it this address:
+      <code>{{ mcp_address }}</code>{% endif %}</p>
+    {% include 'partials/mcp_connections.html' %}
+  </div>
+</div>
+{% endif %}
 {% endblock %}
