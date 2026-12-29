@@ -1,23 +1,28 @@
+import base64
 import datetime
+import hashlib
+import json
 import os
 import shutil
 import tempfile
 from datetime import date as date_class, timedelta
 from io import BytesIO
 from unittest import mock
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlparse
 
 from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.files.base import ContentFile
 from django.core.files.uploadedfile import SimpleUploadedFile
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from oauth2_provider.models import AccessToken, RefreshToken
+from bs4 import BeautifulSoup
 from PIL import Image
 
-from main import audit, permissions, recipe_query, safe_fetch, timezones, views
+from main import audit, permissions, recipe_query, safe_fetch, scraping, timezones, views
 from main.api import authentication as api_auth
 from main.forms import URLScrapeFormBatch
 from main.models import (
@@ -27,6 +32,7 @@ from main.models import (
     AuditSettings,
     Favorite,
     FreezerItem,
+    McpSettings,
     MealPlan,
     MealPlanGroup,
     Recipe,
@@ -1609,6 +1615,47 @@ class AddFromUrlTests(TestCase):
         self.assertEqual(len(result['success']), 2)
 
 
+class RecipeJsonLdTests(SimpleTestCase):
+    """Reading a recipe from the structured data in a page."""
+
+    def extract(self, **recipe):
+        data = json.dumps({'@type': 'Recipe', 'name': 'Curry', **recipe})
+        return scraping.extract_recipe_json_ld(
+            BeautifulSoup(f'<script type="application/ld+json">{data}</script>', 'html.parser'))
+
+    def test_steps_come_out_as_one_numbered_list_whatever_their_shape(self):
+        step = {'@type': 'HowToStep', 'text': 'Chop.'}
+        for name, instructions in {
+            'strings': ['Chop.', 'Fry.'],
+            'steps': [step, {'@type': 'HowToStep', 'text': 'Fry.'}],
+            'a list in a list': [['Chop.', 'Fry.']],
+            'a list as the text': [{'@type': 'HowToStep', 'text': ['Chop.', 'Fry.']}],
+            'sections': [{'@type': 'HowToSection', 'name': 'Prep', 'itemListElement': [step]},
+                         {'@type': 'HowToSection', 'name': 'Cook', 'itemListElement': ['Fry.']}],
+            'one list object': {'@type': 'ItemList', 'itemListElement': [step, 'Fry.']},
+            'only a name': [step, {'@type': 'HowToStep', 'name': 'Fry.'}],
+            'empty ones between': ['', step, {'@type': 'HowToStep', 'text': ' '}, None, [], 'Fry.'],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.extract(recipeInstructions=instructions)['instructions'], '1. Chop.\n2. Fry.')
+
+    def test_instructions_in_one_piece_are_not_numbered(self):
+        self.assertEqual(self.extract(recipeInstructions='Chop.\nFry.')['instructions'], 'Chop.\nFry.')
+
+    def test_entities_are_decoded(self):
+        recipe = self.extract(name='Mac &amp; cheese', description='It&#039;s good',
+                              recipeIngredient=['&#189; cup dal', '1&#8531;&nbsp;cup rice'],
+                              recipeInstructions=[{'text': 'Heat to 180&deg;.'}])
+        self.assertEqual(recipe, {'name': 'Mac & cheese', 'description': "It's good",
+                                  'ingredients': '½ cup dal\n1⅓ cup rice', 'instructions': '1. Heat to 180°.'})
+
+    def test_a_lone_ingredient_stays_whole(self):
+        self.assertEqual(self.extract(recipeIngredient='rice')['ingredients'], 'rice')
+
+    def test_missing_parts_are_left_out(self):
+        self.assertEqual(self.extract(description=None, recipeInstructions=[{}]), {'name': 'Curry', 'description': ''})
+
+
 class PermissionTests(TestCase):
     """Roles and permissions: what each role grants, and that every view asks."""
 
@@ -1621,6 +1668,7 @@ class PermissionTests(TestCase):
         'password-change', 'password-change-done',
         'whats-new-dismiss',             # your own popup state
         'profile-api-session-revoke',    # your own API sessions
+        'profile-mcp-disconnect',        # your own connected agents
         'get-progress',                  # polls a task the user already started
     }
 
@@ -3151,3 +3199,540 @@ class SafeFetchTests(TestCase):
         with self.resolve_to('127.0.0.1'):
             response = self.client.get(reverse('recipe-add-url'), {'url': 'http://localhost:8000/admin/'})
         self.assertContains(response, 'private or local address')
+
+
+_MCP_SITE = 'http://testserver'
+_MCP_CLIENT_ID = 'https://claude.ai/oauth/test-client'
+_MCP_REDIRECT = 'http://localhost:4321/callback'
+
+
+class FakeMetadataFetcher:
+    """Stands in for fetching the document an app identifies itself with."""
+
+    def fetch(self, client_id):
+        return {'client_id': client_id, 'client_name': 'Test App', 'redirect_uris': ['http://localhost/callback'],
+                'grant_types': ['authorization_code', 'refresh_token'], 'token_endpoint_auth_method': 'none'}, 3600
+
+
+@override_settings(MCP_BASE_URL=_MCP_SITE, OAUTH2_PROVIDER={
+    **settings.OAUTH2_PROVIDER,
+    'OIDC_ISS_ENDPOINT': _MCP_SITE,
+    'OAUTH2_PROTECTED_RESOURCE_IDENTIFIER': f'{_MCP_SITE}/mcp',
+    'CIMD_METADATA_FETCHER': 'main.tests.FakeMetadataFetcher',
+})
+class McpTestCase(ApiTestCase):
+    """Helpers for connecting and calling tools the way an AI agent would."""
+
+    VERIFIER = 'v' * 64
+
+    def setUp(self):
+        super().setUp()
+        McpSettings(enabled=True).save()
+
+    def authorize_params(self, **changes):
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(self.VERIFIER.encode()).digest()).decode().rstrip('=')
+        params = {'client_id': _MCP_CLIENT_ID, 'redirect_uri': _MCP_REDIRECT, 'response_type': 'code',
+                  'scope': 'jolof', 'state': 'xyz', 'code_challenge': challenge, 'code_challenge_method': 'S256',
+                  'resource': f'{_MCP_SITE}/mcp', **changes}
+        return {name: value for name, value in params.items() if value is not None}
+
+    def authorize(self, allow=True, **changes):
+        """Log in and answer the consent page; returns what's sent back to the app."""
+        self.client.force_login(self.user)
+        page = self.client.get('/oauth/authorize/', self.authorize_params(**changes))
+        self.assertEqual(page.status_code, 200, page.content)
+        form = {name: value for name, value in page.context['form'].initial.items() if value is not None}
+        if allow:
+            form['allow'] = 'true'
+        response = self.client.post('/oauth/authorize/', form)
+        self.assertEqual(response.status_code, 302, response.content)
+        self.client.logout()
+        self.assertTrue(response['Location'].startswith(_MCP_REDIRECT))
+        return {name: values[0] for name, values in parse_qs(urlparse(response['Location']).query).items()}
+
+    def swap(self, **data):
+        return self.client.post('/oauth/token/', {'client_id': _MCP_CLIENT_ID, **data})
+
+    def connect(self, **changes):
+        response = self.swap(grant_type='authorization_code', code=self.authorize(**changes)['code'],
+                             redirect_uri=_MCP_REDIRECT, code_verifier=self.VERIFIER)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def refresh(self, tokens):
+        return self.swap(grant_type='refresh_token', refresh_token=tokens['refresh_token'])
+
+    def rpc(self, method, params=None, token=None, version='2026-07-28'):
+        headers = {'Accept': 'application/json, text/event-stream', 'MCP-Protocol-Version': version,
+                   'Mcp-Method': method}
+        params = dict(params or {})
+        if 'name' in params:
+            headers['Mcp-Name'] = params['name']
+        if version == '2026-07-28':
+            params['_meta'] = {'io.modelcontextprotocol/protocolVersion': version,
+                               'io.modelcontextprotocol/clientCapabilities': {}}
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        return self.client.post('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': method, 'params': params},
+                                content_type='application/json', headers=headers)
+
+    def call(self, name, token, version='2026-07-28', /, **arguments):
+        response = self.rpc('tools/call', {'name': name, 'arguments': arguments}, token, version)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['result']
+
+    def search(self, token, version='2026-07-28', /, **arguments):
+        return self.call('search_recipes', token, version, **arguments)
+
+    def read(self, name, token, /, **arguments):
+        """A tool call that should work; returns its data."""
+        result = self.call(name, token, **arguments)
+        self.assertFalse(result.get('isError'), result)
+        return result['structuredContent']
+
+
+class McpTests(McpTestCase):
+    """The MCP server, from an app's first request to a tool call."""
+
+    # --- Off by default ---
+
+    def test_everything_is_a_404_when_turned_off(self):
+        for site, switch in (('', True), (_MCP_SITE, False)):
+            McpSettings(enabled=switch).save()
+            for path in ('/mcp', '/oauth/authorize/', '/oauth/token/', '/oauth/revoke/',
+                         '/.well-known/oauth-authorization-server', '/.well-known/oauth-protected-resource/mcp'):
+                with self.subTest(path=path, site=site), override_settings(MCP_BASE_URL=site):
+                    self.assertEqual(self.client.get(path).status_code, 404)
+        McpSettings.objects.all().delete()
+        self.assertFalse(McpSettings.load().enabled)
+
+    # --- Finding the login server ---
+
+    def test_a_request_without_a_token_is_told_where_to_log_in(self):
+        response = self.rpc('tools/list')
+        self.assertEqual(response.status_code, 401)
+        url = f'{_MCP_SITE}/.well-known/oauth-protected-resource/mcp'
+        self.assertIn(f'resource_metadata="{url}"', response['WWW-Authenticate'])
+        resource = self.client.get(url).json()
+        self.assertEqual(resource['resource'], f'{_MCP_SITE}/mcp')
+        self.assertEqual(resource['authorization_servers'], [_MCP_SITE])
+        server = self.client.get('/.well-known/oauth-authorization-server').json()
+        self.assertEqual(server['issuer'], _MCP_SITE)
+        self.assertEqual(server['authorization_endpoint'], f'{_MCP_SITE}/oauth/authorize/')
+        self.assertEqual(server['token_endpoint'], f'{_MCP_SITE}/oauth/token/')
+        self.assertEqual(server['code_challenge_methods_supported'], ['S256'])
+        self.assertTrue(server['client_id_metadata_document_supported'])
+        self.assertIn('none', server['token_endpoint_auth_methods_supported'])
+
+    # --- Consent ---
+
+    def test_consent_needs_a_login_and_api_access(self):
+        response = self.client.get('/oauth/authorize/', self.authorize_params())
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response['Location'].startswith(settings.LOGIN_URL))
+        self.client.force_login(self.make_user('nobody', Role.objects.create(name='Nothing', permissions=[])))
+        self.assertEqual(self.client.get('/oauth/authorize/', self.authorize_params()).status_code, 403)
+
+    def test_consent_page_names_the_app_the_user_and_the_destination(self):
+        self.client.force_login(self.user)
+        page = self.client.get('/oauth/authorize/', self.authorize_params())
+        for text in ('Test App', 'agent', 'localhost', 'on this computer'):
+            self.assertContains(page, text)
+
+    def test_cancel_gives_the_app_nothing(self):
+        answer = self.authorize(allow=False)
+        self.assertEqual(answer['error'], 'access_denied')
+        self.assertNotIn('code', answer)
+
+    def test_unknown_hosts_and_other_redirects_are_refused(self):
+        self.client.force_login(self.user)
+        for changes in ({'client_id': 'https://evil.example/app'}, {'redirect_uri': 'https://evil.example/callback'}):
+            with self.subTest(changes):
+                response = self.client.get('/oauth/authorize/', self.authorize_params(**changes))
+                self.assertEqual(response.status_code, 400)
+                self.assertContains(response, "couldn't be connected", status_code=400, html=False)
+
+    def test_pkce_is_required(self):
+        self.client.force_login(self.user)
+        response = self.client.get('/oauth/authorize/', self.authorize_params(
+            code_challenge=None, code_challenge_method=None))
+        self.assertEqual(response.status_code, 302)
+        self.assertIn('error=invalid_request', response['Location'])
+        code = self.authorize()['code']
+        self.assertEqual(self.swap(grant_type='authorization_code', code=code, redirect_uri=_MCP_REDIRECT,
+                                   code_verifier='w' * 64).status_code, 400)
+
+    # --- Tools ---
+
+    def test_search_goes_through_the_api(self):
+        Recipe.objects.create(name='Jollof rice', description='Red', vegan=True)
+        Recipe.objects.create(name='Beef stew')
+        token = self.connect()['access_token']
+        tools = self.rpc('tools/list', token=token).json()['result']['tools']
+        self.assertEqual({t['name'] for t in tools if t['annotations']['readOnlyHint']}, {
+            'search_recipes', 'get_recipe', 'list_tags', 'get_meal_plan', 'get_workspace', 'get_freezer'})
+        self.assertEqual({t['name'] for t in tools if t['annotations'].get('destructiveHint')}, {
+            'plan_meal', 'remove_meal', 'remove_from_workspace', 'remove_from_freezer', 'update_recipe'})
+        result = self.search(token, vegan=True)
+        self.assertFalse(result.get('isError'), result)
+        data = result['structuredContent']
+        self.assertEqual([r['name'] for r in data['results']], ['Jollof rice'])
+        self.assertEqual(data['count'], 1)
+        self.assertNotIn('next', data)
+
+    def test_get_recipe(self):
+        recipe = Recipe.objects.create(name='Jollof rice', ingredients='rice', instructions='Cook it.')
+        token = self.connect()['access_token']
+        # As in production, where the app itself is only ever asked over http.
+        with override_settings(MCP_BASE_URL='https://testserver'):
+            AccessToken.objects.update(resource=['https://testserver/mcp'])
+            data = self.read('get_recipe', token, recipe_id=recipe.pk)
+            missing = self.call('get_recipe', token, recipe_id=recipe.pk + 1)
+        self.assertEqual((data['ingredients'], data['instructions']), ('rice', 'Cook it.'))
+        self.assertEqual(data['web_url'], f'https://testserver{reverse("recipe-detail", args=[recipe.slug])}')
+        self.assertNotIn('image_url', data)
+        self.assertTrue(missing['isError'])
+
+    def test_list_tags(self):
+        recipe = Recipe.objects.create(name='Jollof rice')
+        recipe.tags.add(Tag.objects.create(label='cuisine', value='nigerian'))
+        Tag.objects.create(label='course', value='dessert')
+        data = self.read('list_tags', self.connect()['access_token'], query='niger')
+        self.assertEqual([(t['label'], t['value'], t['recipe_count']) for t in data['results']],
+                         [('cuisine', 'nigerian', 1)])
+
+    def test_planner_tools_show_only_the_users_own_planner(self):
+        other = self.make_user('other', permissions.system_role(permissions.READ_ONLY))
+        for user, text in ((self.user, 'Mine'), (other, 'Theirs')):
+            MealPlan.objects.create(user=user, date='2026-10-05', slot=1, custom_text=text)
+            WorkspaceItem.objects.create(user=user, custom_text=text)
+            FreezerItem.objects.create(user=user, custom_text=text)
+        token = self.connect()['access_token']
+        plan = self.read('get_meal_plan', token, start='2026-10-01', end='2026-10-07')
+        self.assertEqual([(e['date'], e['name']) for e in plan['entries']], [('2026-10-05', 'Mine')])
+        for tool in ('get_workspace', 'get_freezer'):
+            with self.subTest(tool):
+                self.assertEqual([i['name'] for i in self.read(tool, token)['items']], ['Mine'])
+
+    def test_meal_plan_dates(self):
+        token = self.connect()['access_token']
+        UserProfile.objects.filter(user=self.user).update(timezone='Pacific/Kiritimati')
+        today = timezones.today_for(self.user)
+        self.assertEqual(self.read('get_meal_plan', token)['start'], today.isoformat())
+        backwards = self.call('get_meal_plan', token, start='2026-10-07', end='2026-10-01')
+        self.assertTrue(backwards['isError'])
+        self.assertIn('before start', backwards['content'][0]['text'])
+
+    def test_older_clients_work_too(self):
+        Recipe.objects.create(name='Beef stew')
+        token = self.connect()['access_token']
+        hello = self.rpc('initialize', {'protocolVersion': '2025-11-25', 'capabilities': {},
+                                        'clientInfo': {'name': 't', 'version': '1'}}, token, '2025-11-25')
+        self.assertEqual(hello.json()['result']['protocolVersion'], '2025-11-25')
+        self.assertEqual(self.search(token, '2025-11-25', query='beef')['structuredContent']['count'], 1)
+
+    def test_api_errors_reach_the_model(self):
+        result = self.search(self.connect()['access_token'], tags=['nonsense'])
+        self.assertTrue(result['isError'])
+        self.assertIn('label:value', result['content'][0]['text'])
+
+    def test_each_tool_needs_its_own_api_permission(self):
+        self.user.profile.role = Role.objects.create(name='Planner only', permissions=[permissions.API_MEALPLAN_READ])
+        self.user.profile.save()
+        self.user = User.objects.get(pk=self.user.pk)
+        token = self.connect()['access_token']
+        self.read('get_meal_plan', token)
+        for name, arguments in (('search_recipes', {}), ('get_recipe', {'recipe_id': 1}), ('list_tags', {})):
+            with self.subTest(name):
+                result = self.call(name, token, **arguments)
+                self.assertTrue(result['isError'])
+                self.assertIn("role doesn't include", result['content'][0]['text'])
+
+    # --- What isn't accepted ---
+
+    def test_browser_and_api_logins_are_not_accepted(self):
+        api_token = self.token_for()
+        self.assertEqual(self.rpc('tools/list', token=api_token).status_code, 401)
+        self.client.force_login(self.user)
+        self.assertEqual(self.rpc('tools/list').status_code, 401)
+        self.client.logout()
+        self.assertEqual(self.get('/api/v1/recipes/', token=self.connect()['access_token']).status_code, 401)
+
+    def test_tokens_for_another_site_or_none_are_refused(self):
+        for resource in ('https://other.example/mcp', None):
+            with self.subTest(resource):
+                token = self.connect(resource=resource)['access_token']
+                self.assertEqual(self.rpc('tools/list', token=token).status_code, 401)
+
+    def test_only_hashes_of_tokens_are_stored(self):
+        tokens = self.connect()
+        for model, name in ((AccessToken, 'access_token'), (RefreshToken, 'refresh_token')):
+            row = model.objects.get()
+            self.assertEqual(row.token, '')
+            self.assertEqual(row.token_checksum, hashlib.sha256(tokens[name].encode()).hexdigest())
+
+    # --- How a connection ends ---
+
+    def test_refreshing_swaps_both_tokens(self):
+        first = self.connect()
+        second = self.refresh(first).json()
+        self.assertEqual(self.rpc('tools/list', token=first['access_token']).status_code, 401)
+        self.assertEqual(self.rpc('tools/list', token=second['access_token']).status_code, 200)
+
+    def test_a_reused_refresh_token_ends_the_connection(self):
+        first = self.connect()
+        second = self.refresh(first).json()
+        self.assertEqual(self.refresh(first).status_code, 400)
+        self.assertEqual(self.rpc('tools/list', token=second['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(second).status_code, 400)
+
+    def test_expiry(self):
+        tokens = self.connect()
+        AccessToken.objects.update(expires=timezone.now() - timedelta(minutes=1))
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=31))
+        self.assertEqual(self.refresh(tokens).json()['error'], 'invalid_grant')
+
+    def test_changing_the_password_ends_connections(self):
+        tokens = self.connect()
+        self.user.set_password('different1!')
+        self.user.save()
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
+
+    def test_other_account_edits_do_not(self):
+        tokens = self.connect()
+        self.user.first_name = 'Ada'
+        self.user.save()
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 200)
+
+    def test_deactivated_users_and_lost_api_access_are_shut_out(self):
+        tokens = self.connect()
+        User.objects.filter(pk=self.user.pk).update(is_active=False)
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 401)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
+        User.objects.filter(pk=self.user.pk).update(is_active=True)
+        UserProfile.objects.filter(user=self.user).update(role=Role.objects.create(name='Nothing', permissions=[]))
+        self.assertEqual(self.rpc('tools/list', token=tokens['access_token']).status_code, 403)
+        self.assertEqual(self.refresh(tokens).status_code, 400)
+
+
+class McpWriteTests(McpTestCase):
+    """The tools that change things."""
+
+    def setUp(self):
+        super().setUp()
+        self.user.profile.role = Role.objects.create(name='Writer', permissions=[
+            permissions.API_RECIPE_READ_WRITE, permissions.API_MEALPLAN_READ_WRITE])
+        self.user.profile.save()
+        self.user = User.objects.get(pk=self.user.pk)
+        self.mcp_token = self.connect()['access_token']
+        self.recipe = Recipe.objects.create(name='Pho', ingredients='noodles', instructions='boil',
+                                            notes='mine', rating=3)
+
+    def ok(self, tool, /, **arguments):
+        return self.read(tool, self.mcp_token, **arguments)
+
+    def refused(self, tool, text, /, **arguments):
+        result = self.call(tool, self.mcp_token, **arguments)
+        self.assertTrue(result.get('isError'), result)
+        self.assertIn(text, result['content'][0]['text'])
+
+    def stamp(self):
+        return self.ok('get_recipe', recipe_id=self.recipe.pk)['updated_at']
+
+    # --- Planner ---
+
+    def test_plan_a_meal(self):
+        first = self.ok('plan_meal', day='2026-10-05', recipe_id=self.recipe.pk)
+        self.assertEqual((first['entry']['name'], first['entry']['date']), ('Pho', '2026-10-05'))
+        self.assertFalse(first['replaced_another_meal'])
+        slot = first['entry']['slot']
+        self.refused('plan_meal', 'already in that slot', day='2026-10-05', custom_text='Pizza', slot=slot)
+        self.assertEqual(MealPlan.objects.get().display_name, 'Pho')
+        second = self.ok('plan_meal', day='2026-10-05', custom_text='Pizza', slot=slot, replace=True)
+        self.assertTrue(second['replaced_another_meal'])
+        self.assertEqual(MealPlan.objects.get().display_name, 'Pizza')
+        self.refused('plan_meal', 'either recipe_id or custom_text', day='2026-10-05')
+
+    def test_move_and_remove_a_meal(self):
+        one = self.ok('plan_meal', day='2026-10-05', custom_text='One')['entry']
+        two = self.ok('plan_meal', day='2026-10-06', custom_text='Two')['entry']
+        self.refused('move_meal', 'swap=true', entry_id=one['id'], day='2026-10-06', slot=two['slot'])
+        moved = self.ok('move_meal', entry_id=one['id'], day='2026-10-06', slot=two['slot'], swap=True)
+        self.assertEqual((moved['entry']['date'], moved['swapped_with']['date']), ('2026-10-06', '2026-10-05'))
+        self.assertEqual(self.ok('remove_meal', entry_id=one['id']), {'removed': one['id']})
+        self.assertEqual(MealPlan.objects.get().pk, two['id'])
+
+    def test_workspace_and_freezer(self):
+        for place, model in (('workspace', WorkspaceItem), ('freezer', FreezerItem)):
+            with self.subTest(place):
+                added = self.ok(f'add_to_{place}', recipe_id=self.recipe.pk)
+                self.assertFalse(added['was_already_there'])
+                self.assertTrue(self.ok(f'add_to_{place}', recipe_id=self.recipe.pk)['was_already_there'])
+                self.ok(f'remove_from_{place}', item_id=added['item']['id'])
+                self.assertFalse(model.objects.exists())
+
+    def test_other_planners_are_out_of_reach(self):
+        other = self.make_user('other', permissions.system_role(permissions.READ_ONLY))
+        entry = MealPlan.objects.create(user=other, date='2026-10-05', slot=1, custom_text='Theirs')
+        item = FreezerItem.objects.create(user=other, custom_text='Theirs')
+        self.refused('remove_meal', '', entry_id=entry.pk)
+        self.refused('move_meal', '', entry_id=entry.pk, day='2026-10-09')
+        self.refused('remove_from_freezer', '', item_id=item.pk)
+        entry.refresh_from_db()
+        self.assertEqual(entry.date.isoformat(), '2026-10-05')
+        self.assertTrue(FreezerItem.objects.filter(pk=item.pk).exists())
+
+    # --- Recipes ---
+
+    def test_add_a_recipe(self):
+        data = self.ok('add_recipe', name='Suya', ingredients='beef', instructions='grill',
+                       tags=['cuisine:nigerian'], rating=5)
+        recipe = Recipe.objects.get(pk=data['id'])
+        self.assertEqual((recipe.name, recipe.rating, recipe.vegan, recipe.is_public), ('Suya', 5, False, False))
+        self.assertEqual(data['tags'], ['cuisine:nigerian'])
+        self.assertNotIn('image_url', data)
+        self.refused('add_recipe', 'source_url: ', name='X', ingredients='x', instructions='x',
+                     source_url='javascript:alert(1)')
+
+    def test_update_changes_only_what_is_given(self):
+        self.recipe.tags.add(Tag.objects.create(label='course', value='main'))
+        data = self.ok('update_recipe', recipe_id=self.recipe.pk, expected_updated_at=self.stamp(),
+                       name='Pho Bo', add_tags=['cuisine:thai'], clear=['rating'])
+        self.recipe.refresh_from_db()
+        self.assertEqual((self.recipe.name, self.recipe.rating, self.recipe.notes, self.recipe.ingredients),
+                         ('Pho Bo', None, 'mine', 'noodles'))
+        self.assertEqual(data['tags'], ['course:main', 'cuisine:thai'])
+
+    def test_update_needs_a_fresh_read(self):
+        stamp = self.stamp()
+        self.recipe.notes = 'edited meanwhile'
+        self.recipe.save()
+        self.refused('update_recipe', 'has changed', recipe_id=self.recipe.pk, expected_updated_at=stamp, notes='x')
+        self.refused('update_recipe', 'expected_updated_at', recipe_id=self.recipe.pk, notes='x')
+        self.refused('update_recipe', 'both set and cleared', recipe_id=self.recipe.pk,
+                     expected_updated_at=self.stamp(), notes='x', clear=['notes'])
+        self.recipe.refresh_from_db()
+        self.assertEqual(self.recipe.notes, 'edited meanwhile')
+
+    def test_favorites(self):
+        self.ok('set_favorite', recipe_id=self.recipe.pk, favorite=True)
+        self.assertEqual(Favorite.objects.get().user, self.user)
+        self.ok('set_favorite', recipe_id=self.recipe.pk, favorite=False)
+        self.assertFalse(Favorite.objects.exists())
+
+    def test_import_refuses_private_addresses(self):
+        self.refused('import_recipe', 'url: ', url='http://127.0.0.1/recipe')
+
+    def test_changes_are_credited_in_the_audit_log(self):
+        AuditLog.objects.all().delete()
+        self.ok('update_recipe', recipe_id=self.recipe.pk, expected_updated_at=self.stamp(), notes='x')
+        self.assertEqual(AuditLog.objects.get(object_type='Recipe').actor, self.user)
+
+    def test_read_only_roles_cannot_change_anything(self):
+        stamp = self.stamp()
+        UserProfile.objects.filter(user=self.user).update(role=permissions.system_role(permissions.READ_ONLY))
+        for tool, arguments in {
+            'plan_meal': {'day': '2026-10-05', 'custom_text': 'x'}, 'move_meal': {'entry_id': 1, 'slot': 2},
+            'remove_meal': {'entry_id': 1}, 'add_to_workspace': {'custom_text': 'x'},
+            'remove_from_workspace': {'item_id': 1}, 'add_to_freezer': {'custom_text': 'x'},
+            'remove_from_freezer': {'item_id': 1}, 'import_recipe': {'url': 'https://example.com'},
+            'add_recipe': {'name': 'x', 'ingredients': 'x', 'instructions': 'x'},
+            'update_recipe': {'recipe_id': self.recipe.pk, 'expected_updated_at': stamp, 'notes': 'x'},
+        }.items():
+            with self.subTest(tool):
+                self.refused(tool, "role doesn't include", **arguments)
+
+
+class McpSettingsUiTests(McpTestCase):
+    """The switch in Platform Settings, and the lists of connected agents."""
+
+    def setUp(self):
+        super().setUp()
+        self.admin = self.make_user('boss', permissions.system_role(permissions.ADMINISTRATOR))
+        self.tokens = self.connect()
+
+    def works(self, tokens):
+        return self.rpc('tools/list', token=tokens['access_token']).status_code == 200
+
+    def live(self):
+        return RefreshToken.objects.get(user=self.user, revoked=None)
+
+    def test_switch(self):
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(reverse('platform-settings')), f'{_MCP_SITE}/mcp')
+        self.assertContains(self.client.post(reverse('mcp-settings'), {}), 'Saved.')
+        self.assertFalse(McpSettings.load().enabled)
+        self.assertFalse(self.works(self.tokens))
+        self.assertTrue(AuditLog.objects.filter(object_type='MCP settings', actor=self.admin).exists())
+        self.client.post(reverse('mcp-settings'), {'enabled': 'on'})
+        self.assertTrue(self.works(self.tokens))
+
+    def test_idle_timeout_applies_to_agents_already_connected(self):
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=10))
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.post(reverse('mcp-settings'), {'idle_timeout_days': 9}), 'Saved.')
+        self.assertTrue(McpSettings.load().enabled)
+        self.assertEqual(self.refresh(self.tokens).json()['error'], 'invalid_grant')
+        self.client.post(reverse('mcp-settings'), {'idle_timeout_days': 60})
+        self.assertEqual(self.refresh(self.tokens).status_code, 200)
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get('/oauth/authorize/', self.authorize_params()), 'unused for 60 days')
+
+    def test_idle_timeout_limits(self):
+        self.client.force_login(self.admin)
+        for days in (0, 366, ''):
+            with self.subTest(days=days):
+                self.assertNotContains(self.client.post(reverse('mcp-settings'), {'idle_timeout_days': days}), 'Saved.')
+        self.assertEqual(McpSettings.load().idle_timeout_days, 30)
+        self.assertGreaterEqual(settings.OAUTH2_PROVIDER['REFRESH_TOKEN_EXPIRE_SECONDS'],
+                                McpSettings.MAX_IDLE_DAYS * 24 * 60 * 60)
+
+    def test_without_an_address_there_is_no_switch(self):
+        self.client.force_login(self.admin)
+        with override_settings(MCP_BASE_URL=''):
+            response = self.client.get(reverse('platform-settings'))
+        self.assertContains(response, 'MCP_BASE_URL')
+        self.assertNotContains(response, reverse('mcp-settings'))
+
+    def test_only_platform_admins_reach_the_settings(self):
+        self.client.force_login(self.user)
+        self.assertEqual(self.client.post(reverse('mcp-settings'), {}).status_code, 403)
+        self.assertEqual(self.client.post(reverse('mcp-disconnect', args=[self.live().pk])).status_code, 403)
+        self.assertTrue(McpSettings.load().enabled)
+
+    def test_profile_lists_and_disconnects_only_your_own(self):
+        url = reverse('profile-mcp-disconnect', args=[self.live().pk])
+        self.client.force_login(self.admin)
+        self.assertNotContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertEqual(self.client.post(url).status_code, 404)
+        self.assertTrue(self.works(self.tokens))
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertContains(self.client.post(url), 'No connected agents.')
+        self.assertFalse(self.works(self.tokens))
+        self.assertEqual(self.refresh(self.tokens).status_code, 400)
+
+    def test_admins_can_disconnect_anyone(self):
+        other = self.connect()  # The same person's second connection, which should survive.
+        first = RefreshToken.objects.order_by('pk').first()
+        self.client.force_login(self.admin)
+        self.assertContains(self.client.get(reverse('platform-settings')), 'Test App', count=2)
+        self.assertContains(self.client.post(reverse('mcp-disconnect', args=[first.pk])), 'Test App', count=1)
+        self.assertFalse(self.works(self.tokens))
+        self.assertTrue(self.works(other))
+
+    def test_a_connection_is_one_row_and_an_old_page_can_still_end_it(self):
+        old = self.live().pk
+        newer = self.refresh(self.tokens).json()
+        self.client.force_login(self.user)
+        self.assertContains(self.client.get(reverse('profile')), 'Test App', count=1)
+        self.client.post(reverse('profile-mcp-disconnect', args=[old]))
+        self.assertFalse(self.works(newer))
+
+    def test_expired_connections_are_cleared_away(self):
+        AccessToken.objects.update(expires=timezone.now() - timedelta(days=31))
+        self.client.force_login(self.user)
+        self.assertNotContains(self.client.get(reverse('profile')), 'Test App')
+        self.assertFalse(RefreshToken.objects.exists())

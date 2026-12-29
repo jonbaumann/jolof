@@ -1,0 +1,44 @@
+{% comment %}
+Connected agents, with a Disconnect button each. Used on the Profile page
+(your own: mcp_connections_own) and Platform Settings (everyone's). Swapped in
+place after a disconnect.
+{% endcomment %}
+<div id="mcp-connections">
+    {% if mcp_connections %}
+    <div class="table-responsive">
+        <table class="table table-sm align-middle mb-0">
+            <thead>
+                <tr class="small text-secondary text-nowrap">
+                    {% if not mcp_connections_own %}<th>User</th>{% endif %}
+                    <th>Agent</th>
+                    <th title="To within about an hour">Last active</th>
+                    <th title="If not used again">Ends</th>
+                    <th></th>
+                </tr>
+            </thead>
+            <tbody class="small">
+                {% for connection in mcp_connections %}
+                <tr class="text-nowrap">
+                    {% if not mcp_connections_own %}<td>{{ connection.user.username }}</td>{% endif %}
+                    <td>{{ connection.agent_name|default:"Unnamed agent" }}</td>
+                    <td>{{ connection.last_active|date:"M j, H:i" }}</td>
+                    <td>{{ connection.ends|date:"M j" }}</td>
+                    <td class="text-end">
+                        <button class="btn btn-sm btn-outline-danger"
+                                hx-post="{% url mcp_disconnect_url connection.pk %}"
+                                hx-target="#mcp-connections"
+                                hx-swap="outerHTML"
+                                hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'
+                                hx-confirm="Disconnect this agent? It will have to be allowed again before it can use Jolof.">
+                            Disconnect
+                        </button>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="text-secondary small">No connected agents.</div>
+    {% endif %}
+</div>

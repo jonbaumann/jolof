@@ -10,3 +10,6 @@ class MainConfig(AppConfig):
         # module level so the models are loaded by the time audit.py needs them.
         from . import audit
         audit.connect_signals()
+
+        from .mcp_server import oauth
+        oauth.connect_signals()

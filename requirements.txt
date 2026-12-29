@@ -5,10 +5,13 @@ crispy-bootstrap5==2025.4
 Django==5.2.18
 django-crispy-forms==2.4
 django-htmx==1.23.2
+django-oauth-toolkit==3.4.2
+django-stateless-mcp==0.1.11
 django-storages[s3]==1.14.6
 djangorestframework==3.16.1
 drf-spectacular==0.30.0
 gunicorn==26.2.0
+mcp==2.4.1
 pillow==11.3.0
 psycopg2-binary==2.9.10
 python-decouple==3.8

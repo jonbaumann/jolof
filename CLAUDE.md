@@ -34,4 +34,5 @@ htmx and Bootstrap 5 for the front end.
 
 - `docs/api.md`: the REST API's design and code map.
 - `docs/households.md`: shared planners.
+- `docs/mcp.md`: the MCP server for AI agents: login, tools and their rules.
 - `deployment/DEPLOY.md`: the example single-host Docker deploy.

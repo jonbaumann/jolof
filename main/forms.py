@@ -7,7 +7,7 @@ from crispy_forms.layout import Submit
 
 from . import csv_fields, csv_import, permissions
 from . import timezones
-from .models import ApiSettings, AuditSettings, MealPlanGroup, Recipe, Role, UserProfile
+from .models import ApiSettings, AuditSettings, McpSettings, MealPlanGroup, Recipe, Role, UserProfile
 from .tags import get_or_create_tag
 
 
@@ -578,6 +578,30 @@ class AuditRetentionForm(forms.ModelForm):
         if days > 3650:
             raise forms.ValidationError('Retention caps at 3650 days (10 years).')
         return days
+
+
+class McpSettingsForm(forms.ModelForm):
+    """The MCP server's on/off switch."""
+
+    class Meta:
+        model = McpSettings
+        fields = ['enabled']
+        labels = {'enabled': 'Enable MCP Server'}
+        widgets = {'enabled': forms.CheckboxInput(attrs={'class': 'form-check-input', 'role': 'switch'})}
+
+
+class McpTimeoutForm(forms.ModelForm):
+    """How long an idle agent stays connected."""
+
+    class Meta:
+        model = McpSettings
+        fields = ['idle_timeout_days']
+        labels = {'idle_timeout_days': 'Idle timeout (days)'}
+        widgets = {
+            'idle_timeout_days': forms.NumberInput(attrs={
+                'class': 'form-control', 'min': 1, 'max': McpSettings.MAX_IDLE_DAYS, 'style': 'max-width: 8rem;',
+            }),
+        }
 
 
 class ApiSettingsForm(forms.ModelForm):

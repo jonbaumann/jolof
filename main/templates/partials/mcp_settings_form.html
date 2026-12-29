@@ -1,0 +1,52 @@
+{% comment %}
+The MCP server's switch, saved as it's flipped, and its idle timeout. Swapped in
+place after saving either.
+{% endcomment %}
+{% if mcp_address %}
+<form hx-post="{% url 'mcp-settings' %}"
+      hx-trigger="change"
+      hx-target="#mcp-settings"
+      hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+    <div class="form-check form-switch">
+        {{ mcp_settings_form.enabled }}
+        <label class="form-check-label" for="{{ mcp_settings_form.enabled.id_for_label }}">{{ mcp_settings_form.enabled.label }}</label>
+        {% if mcp_settings_saved %}<span class="text-success small ms-2">Saved.</span>{% endif %}
+    </div>
+    <div class="form-text">
+        AI agents such as Claude connect at <code>{{ mcp_address }}</code>. Each person logs in and allows the
+        agent themselves, and it can then do what their role allows through the API.
+        Turning this off blocks every agent at once, without disconnecting them.
+    </div>
+</form>
+<form class="row g-2 align-items-end mt-2"
+      hx-post="{% url 'mcp-settings' %}"
+      hx-target="#mcp-settings"
+      hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+    <div class="col-auto">
+        <label for="{{ mcp_timeout_form.idle_timeout_days.id_for_label }}" class="form-label mb-1 text-secondary small">
+            {{ mcp_timeout_form.idle_timeout_days.label }}
+        </label>
+        {{ mcp_timeout_form.idle_timeout_days }}
+    </div>
+    <div class="col-auto">
+        <button type="submit" class="btn btn-primary">Save</button>
+    </div>
+    <div class="col-12">
+        <div class="form-text">
+            An agent stays connected for as long as it keeps being used, and has to be allowed again once it's
+            gone unused this long, from 1 to 365 days. Changes apply to agents already connected.
+        </div>
+        {% for error in mcp_timeout_form.idle_timeout_days.errors %}
+            <div class="text-danger small">{{ error }}</div>
+        {% endfor %}
+        {% if mcp_timeout_saved %}
+            <div class="text-success small">Saved.</div>
+        {% endif %}
+    </div>
+</form>
+{% else %}
+<div class="text-secondary small">
+    Off. To let AI agents such as Claude connect, set <code>MCP_BASE_URL</code> to this site's public address in
+    Jolof's environment and restart it. A switch then appears here.
+</div>
+{% endif %}
