@@ -1595,6 +1595,18 @@ class AddFromUrlTests(TestCase):
         self.assertContains(response, 'Error fetching URL: 404 Not Found')
         self.assertContains(response, url)
 
+    def test_a_site_that_refuses_imports_is_explained(self):
+        refused = views.requests.HTTPError('403 Client Error', response=mock.Mock(status_code=403))
+        with mock.patch.object(views, 'scrape_recipe_url', side_effect=refused):
+            response = self.client.get(reverse('recipe-add-url'), {'url': 'https://a.example/pie'})
+        self.assertIn("doesn't allow automatic imports", response.context['scrape_errors'][0])
+
+    def test_batch_saves_a_recipe_without_a_description(self):
+        found = {k: v for k, v in self.SCRAPED.items() if k != 'description'}
+        with mock.patch.object(views, 'scrape_recipe_url', return_value=(found, None)):
+            views._recipe_add_url_batch('task_test', ['https://a.example/one'])
+        self.assertEqual(Recipe.objects.get().description, '')
+
     def test_batch_saves_each_recipe_from_its_own_url(self):
         """Each URL is scraped (and its images resolved) against itself; the
         old code resolved every image against the last URL in the list."""
@@ -1622,6 +1634,27 @@ class RecipeJsonLdTests(SimpleTestCase):
         data = json.dumps({'@type': 'Recipe', 'name': 'Curry', **recipe})
         return scraping.extract_recipe_json_ld(
             BeautifulSoup(f'<script type="application/ld+json">{data}</script>', 'html.parser'))
+
+    def test_the_recipe_is_found_wherever_the_page_puts_it(self):
+        recipe = {'@type': 'Recipe', 'name': 'Curry', 'image': ['/curry.jpg']}
+        for name, data in {
+            'alone': recipe,
+            'a list of types': {**recipe, '@type': ['Recipe', 'NewsArticle']},
+            'in a list': [{'@type': 'WebPage'}, recipe],
+            'in a graph beside odd entries': {'@graph': [[], None, 'x', {'@type': 'WebSite'}, recipe]},
+            'as the main entity': {'@type': 'WebPage', 'mainEntity': recipe},
+        }.items():
+            with self.subTest(name):
+                soup = BeautifulSoup('<script type="application/ld+json">{broken</script>'
+                                     f'<script type="application/ld+json">{json.dumps(data)}</script>', 'html.parser')
+                self.assertEqual(scraping.extract_recipe_json_ld(soup)['name'], 'Curry')
+                self.assertEqual(scraping.find_recipe_image(soup, 'https://a.example/x'),
+                                 'https://a.example/curry.jpg')
+
+    def test_a_raw_line_break_in_the_data_is_tolerated(self):
+        soup = BeautifulSoup('<script type="application/ld+json">{"@type": "Recipe", "name": "Red\ncurry"}</script>',
+                             'html.parser')
+        self.assertEqual(scraping.extract_recipe_json_ld(soup)['name'], 'Red\ncurry')
 
     def test_steps_come_out_as_one_numbered_list_whatever_their_shape(self):
         step = {'@type': 'HowToStep', 'text': 'Chop.'}

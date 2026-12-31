@@ -4,7 +4,9 @@ from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, Ho
 from . import audit, csv_export, csv_fields, csv_import, planner, recipe_query, safe_fetch
 from .recipe_query import build_recipe_search_q
 from .mcp_server import connections as mcp_connections
-from .scraping import clean_instructions, extract_and_download_image, scrape_recipe_url
+from .scraping import (
+    REFUSED_STATUSES, SCRAPE_HEADERS, clean_instructions, extract_and_download_image, scrape_recipe_url,
+)
 from .tags import get_or_create_tag
 from . import permissions as perms
 from .permissions import require
@@ -407,7 +409,12 @@ def recipe_add_url(request):
                             })
             return render(request, 'main/recipe_add.html', context)
         except requests.RequestException as e:
-            context['scrape_errors'] = [f'Error fetching URL: {str(e)}']
+            if e.response is not None and e.response.status_code in REFUSED_STATUSES:
+                context['scrape_errors'] = [
+                    f"This site doesn't allow automatic imports (it answered {e.response.status_code}). "
+                    'You can still add the recipe by hand.']
+            else:
+                context['scrape_errors'] = [f'Error fetching URL: {str(e)}']
         except Exception as e:
             context['scrape_errors'] = [f'Error parsing recipe: {str(e)}']
 
@@ -478,7 +485,7 @@ def _recipe_add_url_batch(task_id, url_list):
                         # Save recipe w/ image
                         new_recipe = Recipe.objects.create(
                         name=recipe_data['name'],
-                        description=recipe_data['description'],
+                        description=recipe_data.get('description', ''),
                         ingredients=recipe_data['ingredients'],
                         instructions=clean_instructions(recipe_data['instructions']),
                         url=each_url,
@@ -490,7 +497,7 @@ def _recipe_add_url_batch(task_id, url_list):
                         # Save recipe w/o image
                         new_recipe = Recipe.objects.create(
                         name=recipe_data['name'],
-                        description=recipe_data['description'],
+                        description=recipe_data.get('description', ''),
                         ingredients=recipe_data['ingredients'],
                         instructions=clean_instructions(recipe_data['instructions']),
                         url=each_url,
@@ -1499,14 +1506,11 @@ def _scrape_images(request, task_id=None):
                 
                 try:
                     # Fetch the webpage
-                    headers = {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                    }
-                    response = safe_fetch.get(each_recipe.url, headers=headers, timeout=10)
+                    response = safe_fetch.get(each_recipe.url, headers=SCRAPE_HEADERS, timeout=10)
                     response.raise_for_status()
                     soup = BeautifulSoup(response.content, 'html.parser')
 
-                    image_file = extract_and_download_image(soup, each_recipe.url, headers)
+                    image_file = extract_and_download_image(soup, each_recipe.url, SCRAPE_HEADERS)
             
                 except Exception:
                     recipe_failure.append(each_recipe)

@@ -17,9 +17,17 @@ from . import safe_fetch
 
 logger = logging.getLogger(__name__)
 
+# Says plainly that this is an importer. Posing as a browser does worse: bot
+# filters challenge a "Chrome" that doesn't behave like one, and many of the
+# same sites let this through.
 SCRAPE_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+    'User-Agent': 'RecipeImporter/1.0',
+    'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9',
 }
+
+# How sites answer when they turn an automated request away.
+REFUSED_STATUSES = (401, 403, 429)
 
 
 def fetch_recipe_page(url):
@@ -74,49 +82,60 @@ def _flatten_text(value):
     return [text] if text else []
 
 
-def extract_recipe_json_ld(soup):
-    scripts = soup.find_all('script', type='application/ld+json')
-    for script in scripts:
+def _recipe_in(data):
+    """The first schema.org Recipe in some JSON-LD, or None.
+
+    Its @type can be a list, such as ["Recipe", "NewsArticle"], and it can sit
+    in a list, a @graph or a page's mainEntity, next to entries of any shape.
+    """
+    if isinstance(data, list):
+        return next((found for item in data if (found := _recipe_in(item))), None)
+    if not isinstance(data, dict):
+        return None
+    types = data.get('@type')
+    if types == 'Recipe' or isinstance(types, list) and 'Recipe' in types:
+        return data
+    return _recipe_in(data.get('@graph')) or _recipe_in(data.get('mainEntity'))
+
+
+def find_recipe_json_ld(soup):
+    """The page's schema.org Recipe as a dict, or None."""
+    for script in soup.find_all('script', type='application/ld+json'):
         try:
-            data = json.loads(script.string)
-            
-            # Handle both single objects and arrays
-            if isinstance(data, list):
-                data = next((item for item in data if item.get('@type') == 'Recipe'), None)
-            elif isinstance(data, dict) and data.get('@type') != 'Recipe':
-                # Check if Recipe is nested in @graph
-                if '@graph' in data:
-                    data = next((item for item in data['@graph'] if item.get('@type') == 'Recipe'), None)
-                else:
-                    continue
-            
-            if data and data.get('@type') == 'Recipe':
-                recipe_data = {
-                    'name': _plain_text(data.get('name')),
-                    'description': _plain_text(data.get('description')),
-                }
-                
-                # Extract ingredients
-                ingredients = _flatten_text(data.get('recipeIngredient'))
-                if ingredients:
-                    recipe_data['ingredients'] = '\n'.join(ingredients)
-                
-                # Extract instructions
-                instructions = data.get('recipeInstructions')
-                steps = _flatten_text(instructions)
-                if isinstance(instructions, str):
-                    # All in one piece, so there are no steps to number.
-                    recipe_data['instructions'] = '\n'.join(steps)
-                elif steps:
-                    recipe_data['instructions'] = '\n'.join(
-                        f'{i}. {step}' for i, step in enumerate(steps, 1))
-                
-                return recipe_data
-        # except (json.JSONDecodeError, KeyError, ValueError):
-        except:
+            # Not strict, as sites leave raw line breaks inside strings.
+            recipe = _recipe_in(json.loads(script.string or '', strict=False))
+        except ValueError:
             continue
-            
+        if recipe:
+            return recipe
     return None
+
+
+def extract_recipe_json_ld(soup):
+    data = find_recipe_json_ld(soup)
+    if not data:
+        return None
+
+    recipe_data = {
+        'name': _plain_text(data.get('name')),
+        'description': _plain_text(data.get('description')),
+    }
+
+    ingredients = _flatten_text(data.get('recipeIngredient'))
+    if ingredients:
+        recipe_data['ingredients'] = '\n'.join(ingredients)
+
+    instructions = data.get('recipeInstructions')
+    steps = _flatten_text(instructions)
+    if isinstance(instructions, str):
+        # All in one piece, so there are no steps to number.
+        recipe_data['instructions'] = '\n'.join(steps)
+    elif steps:
+        recipe_data['instructions'] = '\n'.join(
+            f'{i}. {step}' for i, step in enumerate(steps, 1))
+
+    return recipe_data
+
 
 def extract_recipe_fallback(soup):
     recipe_data = {}
@@ -241,33 +260,14 @@ def find_recipe_image(soup, base_url):
     from urllib.parse import urljoin
     
     # Strategy 1: Check JSON-LD structured data
-    scripts = soup.find_all('script', type='application/ld+json')
-    for script in scripts:
-        try:
-            data = json.loads(script.string)
-            
-            if isinstance(data, list):
-                data = next((item for item in data if item.get('@type') == 'Recipe'), None)
-            elif isinstance(data, dict):
-                if '@graph' in data:
-                    data = next((item for item in data['@graph'] if item.get('@type') == 'Recipe'), None)
-            
-            if data and data.get('@type') == 'Recipe':
-                image = data.get('image')
-                if image:
-                    if isinstance(image, str):
-                        return urljoin(base_url, image)
-                    elif isinstance(image, dict):
-                        return urljoin(base_url, image.get('url', ''))
-                    elif isinstance(image, list) and len(image) > 0:
-                        img = image[0]
-                        if isinstance(img, str):
-                            return urljoin(base_url, img)
-                        elif isinstance(img, dict):
-                            return urljoin(base_url, img.get('url', ''))
-        except:
-            continue
-    
+    image = (find_recipe_json_ld(soup) or {}).get('image')
+    if isinstance(image, list) and image:
+        image = image[0]
+    if isinstance(image, dict):
+        image = image.get('url')
+    if image and isinstance(image, str):
+        return urljoin(base_url, image)
+
     # Strategy 2: Look for og:image meta tag
 
     og_image = soup.find('meta', property='og:image')

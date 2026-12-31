@@ -10,6 +10,11 @@ Format rules (kept deliberately simple):
   e.g. `- Manage Tags - Added sorting and bulk tag removal.`
 - Newest version goes at the top.
 
+## 1.35.1 — More reliable imports
+- Import from URL - Many more recipe sites now import, including Allrecipes, Serious Eats and Budget Bytes.
+- Import from URL - Sites that refuse automatic imports now say so clearly.
+- Import from URL - Importing several recipes no longer skips ones without a description.
+
 ## 1.35.0 — MCP Server
 - MCP Server - Connect AI agents such as Claude to search and edit recipes and plan meals for you, within what your role allows.
 - Connected Agents - See and disconnect the agents using your account on your Profile, or everyone's on Platform Settings.
