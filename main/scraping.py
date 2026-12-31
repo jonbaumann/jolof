@@ -6,6 +6,7 @@ import html
 import json
 import logging
 import os
+import re
 from io import BytesIO
 
 import requests
@@ -35,7 +36,12 @@ def fetch_recipe_page(url):
     left to the caller as requests.RequestException."""
     response = safe_fetch.get(url, headers=SCRAPE_HEADERS, timeout=10)
     response.raise_for_status()
-    soup = BeautifulSoup(response.content, 'html.parser')
+    return read_recipe_page(response.content, url)
+
+
+def read_recipe_page(content, url):
+    """Reads the HTML of the page at url and returns (recipe_data, soup)."""
+    soup = BeautifulSoup(content, 'html.parser')
 
     # Try to find JSON-LD structured data (common for recipes)
     recipe_data = extract_recipe_json_ld(soup)
@@ -53,6 +59,13 @@ def scrape_recipe_url(url):
     """Fetches a recipe page and returns (recipe_data, image_file). The image
     is None when the page has no suitable one."""
     recipe_data, soup = fetch_recipe_page(url)
+    return recipe_data, extract_and_download_image(soup, url, SCRAPE_HEADERS)
+
+
+def read_pasted_recipe(content, url):
+    """scrape_recipe_url for a page the user fetched in their own browser. Only
+    the image is downloaded, and that may be refused too."""
+    recipe_data, soup = read_recipe_page(content, url)
     return recipe_data, extract_and_download_image(soup, url, SCRAPE_HEADERS)
 
 
@@ -137,45 +150,64 @@ def extract_recipe_json_ld(soup):
     return recipe_data
 
 
+INGREDIENTS_HEADING = re.compile(r'ingredients\b', re.I)
+STEPS_HEADING = re.compile(r'(directions|instructions|method|preparation|steps)\b', re.I)
+
+
+def _element_text(element):
+    """An element's text on one line, with its own spacing: "28 oz tomatoes"
+    even when each word is in a tag of its own."""
+    return ' '.join(element.get_text().split())
+
+
+def _item_texts(container, tags):
+    return [text for item in container.find_all(tags) if (text := _element_text(item))]
+
+
+def _list_after_heading(soup, pattern):
+    """The items of the first list under a heading such as "Ingredients:", for
+    pages that mark their recipe up as plain text."""
+    for heading in soup.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'b', 'p']):
+        text = _element_text(heading)
+        if len(text) <= 60 and pattern.match(text):
+            found = heading.find_next(['ul', 'ol'])
+            items = _item_texts(found, 'li') if found else []
+            if len(items) > 1:
+                return items
+    return []
+
+
 def extract_recipe_fallback(soup):
+    """What can be read from a page without structured data."""
     recipe_data = {}
-    # Try to find title
-    title = soup.find('h1')
+
+    title = soup.find('h1') or soup.find(class_='wprm-recipe-name') or soup.find('title')
     if title:
-        recipe_data['name'] = title.get_text(strip=True)
-    
-    # Try to find description/summary
+        recipe_data['name'] = _element_text(title)
+
     desc = soup.find('meta', {'name': 'description'})
     if desc:
         recipe_data['description'] = desc.get('content', '')
-    
-    # Try to find ingredients (common class names)
-    ingredients_container = soup.find(['ul', 'div'], class_=lambda x: x and any(
-        term in x.lower() for term in ['ingredient', 'ingredients',]
-    ))
-    if ingredients_container:
-        ingredients = []
-        for item in ingredients_container.find_all(['li', 'p']):
-            text = item.get_text(strip=True)
-            if text:
-                ingredients.append(text)
-        if ingredients:
-            recipe_data['ingredients'] = '\n'.join(ingredients)
-    
-    # Try to find instructions
-    instructions_container = soup.find(['ol', 'div'], class_=lambda x: x and any(
+
+    # Common class names first, then headings.
+    container = soup.find(['ul', 'div'], class_=lambda x: x and 'ingredient' in x.lower())
+    ingredients = (_item_texts(container, ['li', 'p']) if container else []) \
+        or _list_after_heading(soup, INGREDIENTS_HEADING)
+    if ingredients:
+        recipe_data['ingredients'] = '\n'.join(ingredients)
+
+    container = soup.find(['ol', 'div'], class_=lambda x: x and any(
         term in x.lower() for term in ['instruction', 'directions', 'steps', 'method']
     ))
-    if instructions_container:
-        instructions = []
-        for i, item in enumerate(instructions_container.find_all(['li', 'p']), 1):
-            text = item.get_text(strip=True)
-            if text:
-                instructions.append(f"{i}. {text}")
-        if instructions:
-            recipe_data['instructions'] = '\n'.join(instructions)
-    
+    steps = (_item_texts(container, ['li', 'p']) if container else []) \
+        or _list_after_heading(soup, STEPS_HEADING)
+    if steps:
+        # Some pages number the steps in their text already.
+        steps = [re.sub(r'^(step\s+\d+\s*[:.)]|\d+[.)])\s+', '', step, flags=re.I) for step in steps]
+        recipe_data['instructions'] = '\n'.join(f'{i}. {step}' for i, step in enumerate(steps, 1))
+
     return recipe_data
+
 
 class ImageError(Exception):
     """The image couldn't be fetched or used. The message is fit to show a user."""

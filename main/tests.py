@@ -1601,6 +1601,53 @@ class AddFromUrlTests(TestCase):
             response = self.client.get(reverse('recipe-add-url'), {'url': 'https://a.example/pie'})
         self.assertIn("doesn't allow automatic imports", response.context['scrape_errors'][0])
 
+    PASTED = """<html><head><script type="application/ld+json">
+        {"@type": ["Recipe"], "name": "Pie", "recipeIngredient": ["apples"], "recipeInstructions": ["Bake."]}
+        </script></head></html>"""
+
+    def paste(self, **data):
+        with mock.patch.object(safe_fetch, 'get') as get:
+            response = self.client.post(reverse('recipe-add-url'), data)
+        get.assert_not_called()
+        return response
+
+    def test_a_refused_page_can_be_pasted_instead(self):
+        url = 'https://a.example/pie?a=1&b=2'
+        refused = views.requests.HTTPError('403', response=mock.Mock(status_code=403))
+        with mock.patch.object(views, 'scrape_recipe_url', side_effect=refused):
+            response = self.client.get(reverse('recipe-add-url'), {'url': url})
+        self.assertContains(response, 'id="paste-page-form"')
+        response = self.paste(url=url, page_source=self.PASTED)
+        self.assertTemplateUsed(response, 'main/recipe_add.html')
+        self.assertEqual(response.context['form'].initial, {
+            'name': 'Pie', 'description': '', 'ingredients': 'apples', 'instructions': '1. Bake.\n', 'url': url})
+        self.assertFalse(Recipe.objects.exists())
+
+    def test_other_errors_do_not_offer_pasting(self):
+        gone = views.requests.HTTPError('404', response=mock.Mock(status_code=404))
+        for error in (gone, safe_fetch.UnsafeURL('private')):
+            with mock.patch.object(views, 'scrape_recipe_url', side_effect=error):
+                response = self.client.get(reverse('recipe-add-url'), {'url': 'https://a.example/pie'})
+            self.assertNotContains(response, 'paste-page-form')
+
+    def test_a_paste_without_a_recipe_can_be_tried_again(self):
+        url = 'https://a.example/pie'
+        for source in ('', 'Pie. Take apples.', '<h1>Pie</h1>'):
+            with self.subTest(source):
+                response = self.paste(url=url, page_source=source)
+                self.assertTrue(response.context['scrape_errors'])
+                self.assertEqual(response.context['paste_form'].initial['url'], url)
+
+    def test_a_pasted_page_needs_a_web_address(self):
+        response = self.paste(url='javascript:alert(1)', page_source=self.PASTED)
+        self.assertTemplateUsed(response, 'main/recipe_add_url.html')
+        self.assertNotContains(response, 'href="javascript:alert')
+
+    def test_an_import_that_finds_no_recipe_says_so(self):
+        with mock.patch.object(views, 'scrape_recipe_url', return_value=({'name': 'Pie'}, None)):
+            response = self.client.get(reverse('recipe-add-url'), {'url': 'https://a.example/pie'})
+        self.assertContains(response, 'No ingredients or steps')
+
     def test_batch_saves_a_recipe_without_a_description(self):
         found = {k: v for k, v in self.SCRAPED.items() if k != 'description'}
         with mock.patch.object(views, 'scrape_recipe_url', return_value=(found, None)):
@@ -1687,6 +1734,27 @@ class RecipeJsonLdTests(SimpleTestCase):
 
     def test_missing_parts_are_left_out(self):
         self.assertEqual(self.extract(description=None, recipeInstructions=[{}]), {'name': 'Curry', 'description': ''})
+
+
+class RecipeFallbackTests(SimpleTestCase):
+    """Reading a recipe from a page without structured data."""
+
+    def extract(self, page):
+        return scraping.extract_recipe_fallback(BeautifulSoup(page, 'html.parser'))
+
+    def test_a_print_page_keeps_its_name_and_spacing(self):
+        self.assertEqual(self.extract("""<h2 class="wprm-recipe-name">Soup</h2>
+            <ul class="wprm-recipe-ingredients"><li><span>28</span> <span>oz</span> <span>tomatoes</span></li></ul>
+            <div class="wprm-recipe-instructions"><li>Heat <b>gently</b>.</li></div>"""),
+            {'name': 'Soup', 'ingredients': '28 oz tomatoes', 'instructions': '1. Heat gently.'})
+
+    def test_plain_headings_and_lists(self):
+        found = self.extract("""<h1>Kebab</h1><p>Ingredients from our garden make this the best kebab we know of.</p>
+            <ul><li>Share</li><li>Print</li></ul>
+            <p><strong>Ingredients - Serves 4:</strong></p><ul><li>onions</li><li>lemons</li></ul>
+            <h2>Directions</h2><ol><li>Step 1: Mix.</li><li>2. Grill.</li></ol>""")
+        self.assertEqual(found['ingredients'], 'onions\nlemons')
+        self.assertEqual(found['instructions'], '1. Mix.\n2. Grill.')
 
 
 class PermissionTests(TestCase):

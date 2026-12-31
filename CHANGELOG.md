@@ -10,8 +10,14 @@ Format rules (kept deliberately simple):
   e.g. `- Manage Tags - Added sorting and bulk tag removal.`
 - Newest version goes at the top.
 
+## 1.36.0 — Paste a page to import it
+- Import from URL - When a site refuses automatic imports, you can now paste the page's source and Jolof reads the recipe from it.
+- Import from URL - Recipes laid out as plain headings and lists can now be read, and print pages keep their name and spacing.
+- Import from URL - When no ingredients or steps are found, the recipe form now says so.
+- Import from URL - Each failed URL in a batch now has a link to try it on its own.
+
 ## 1.35.1 — More reliable imports
-- Import from URL - Many more recipe sites now import, including Allrecipes, Serious Eats and Budget Bytes.
+- Import from URL - More recipe sites now import, including Budget Bytes and Sally's Baking Addiction.
 - Import from URL - Sites that refuse automatic imports now say so clearly.
 - Import from URL - Importing several recipes no longer skips ones without a description.
 

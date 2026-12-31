@@ -21,7 +21,8 @@
     {% elif job_type == "url_batch" %}
         <i class="bi bi-x-circle"></i> Failed to import {{ fail_count }} recipe URLs:
         {% for each in recipe_failure %}
-            <br><small><a href="{{ each }}" target="_blank">{{ each }}</a></small>
+            <br><small><a href="{{ each }}" target="_blank">{{ each }}</a>
+                (<a href="{% url 'recipe-add-url' %}?url={{ each|urlencode:'' }}" target="_blank">try it on its own</a>)</small>
         {% endfor %}
     {% endif %}
 </div>

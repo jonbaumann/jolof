@@ -1,11 +1,12 @@
 from django.shortcuts import render, redirect, get_object_or_404
 from django.conf import settings
-from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, HouseholdForm, McpSettingsForm, McpTimeoutForm, PreferencesForm, RoleForm, UserAddForm, UserEditForm, UserProfileEditForm, RecipeForm, CSVUploadForm, CSVImportForm, CSVExportForm, URLScrapeFormBatch
+from .forms import AdminSetPasswordForm, ApiSettingsForm, AuditRetentionForm, HouseholdForm, McpSettingsForm, McpTimeoutForm, PreferencesForm, RoleForm, UserAddForm, UserEditForm, UserProfileEditForm, RecipeForm, CSVUploadForm, CSVImportForm, CSVExportForm, PastedPageForm, URLScrapeFormBatch
 from . import audit, csv_export, csv_fields, csv_import, planner, recipe_query, safe_fetch
 from .recipe_query import build_recipe_search_q
 from .mcp_server import connections as mcp_connections
 from .scraping import (
-    REFUSED_STATUSES, SCRAPE_HEADERS, clean_instructions, extract_and_download_image, scrape_recipe_url,
+    REFUSED_STATUSES, SCRAPE_HEADERS, clean_instructions, extract_and_download_image, read_pasted_recipe,
+    scrape_recipe_url,
 )
 from .tags import get_or_create_tag
 from . import permissions as perms
@@ -370,53 +371,78 @@ def recipe_add(request):
         return render(request, 'main/recipe_add.html', context)
 
 
+def _render_imported_recipe(request, url, recipe_data, image_file):
+    """The add-recipe form filled in with what was read from a page."""
+    if 'instructions' in recipe_data:
+        recipe_data['instructions'] = clean_instructions(recipe_data['instructions'])
+
+    image_preview_url = None
+    if image_file:
+        image_file.seek(0)
+        image_data = base64.b64encode(image_file.read()).decode('utf-8')
+        image_preview_url = f"data:image/jpeg;base64,{image_data}"
+
+        # Kept in the session until the form is submitted
+        request.session['scraped_image_data'] = image_data
+        request.session['scraped_image_name'] = image_file.name
+        request.session['scraped_image_type'] = image_file.content_type
+
+    return render(request, 'main/recipe_add.html', {
+        'app_version': settings.VERSION,
+        'form': RecipeForm(initial=recipe_data),
+        'scraped': True,
+        'nothing_found': not (recipe_data.get('ingredients') or recipe_data.get('instructions')),
+        'source_url': url,
+        'scraped_image': image_file is not None,
+        'image_preview_url': image_preview_url,
+    })
+
+
 @require(perms.RECIPE_READ_WRITE)
 def recipe_add_url(request):
     """The add-from-URL page. With ?url= (where a single-URL submission is
     sent) it scrapes that page and shows the recipe form pre-filled, so the
-    recipe can be checked before it's saved."""
+    recipe can be checked before it's saved.
+
+    Many sites refuse requests from servers. Then it offers a box to paste the
+    page's source into, which is posted back here and read the same way."""
     context = {'app_version': settings.VERSION}
-    url = request.GET.get('url', '').strip()
-    if url:
-        try:
-            recipe_data, image_file = scrape_recipe_url(url)
-
-            # Clean up instructions
-            if 'instructions' in recipe_data:
-                recipe_data['instructions'] = clean_instructions(recipe_data['instructions'])
-
-            # Create a form with pre-filled data
-            recipe_form = RecipeForm(initial=recipe_data)
-
-            # Store the image in session for the actual form submission
-            image_preview_url = None
-            if image_file:
-                # Convert to base64 for preview
-                image_file.seek(0)
-                image_data = base64.b64encode(image_file.read()).decode('utf-8')
-                image_preview_url = f"data:image/jpeg;base64,{image_data}"
-
-                # Store in session so it persists when form is submitted
-                request.session['scraped_image_data'] = image_data
-                request.session['scraped_image_name'] = image_file.name
-                request.session['scraped_image_type'] = image_file.content_type
-
-            context.update({'form': recipe_form,
-                            'scraped': True,
-                            'source_url': url,
-                            'scraped_image': image_file is not None,
-                            'image_preview_url': image_preview_url,
-                            })
-            return render(request, 'main/recipe_add.html', context)
-        except requests.RequestException as e:
-            if e.response is not None and e.response.status_code in REFUSED_STATUSES:
-                context['scrape_errors'] = [
-                    f"This site doesn't allow automatic imports (it answered {e.response.status_code}). "
-                    'You can still add the recipe by hand.']
+    if request.method == 'POST':
+        form = PastedPageForm(request.POST)
+        url = request.POST.get('url', '').strip()
+        if form.is_valid():
+            url = form.cleaned_data['url']
+            try:
+                recipe_data, image_file = read_pasted_recipe(form.cleaned_data['page_source'], url)
+            except Exception as e:
+                context['scrape_errors'] = [f'Error parsing recipe: {str(e)}']
             else:
+                if recipe_data.get('ingredients') or recipe_data.get('instructions'):
+                    return _render_imported_recipe(request, url, recipe_data, image_file)
+                context['scrape_errors'] = [
+                    "Couldn't find a recipe in what you pasted. Check that it's the whole page source, "
+                    'not just the text on the page.']
+        else:
+            context['scrape_errors'] = [error for errors in form.errors.values() for error in errors]
+        # A bad address isn't offered as a link.
+        context['paste_form'] = PastedPageForm(initial={'url': '' if 'url' in form.errors else url})
+    else:
+        url = request.GET.get('url', '').strip()
+        if url:
+            try:
+                recipe_data, image_file = scrape_recipe_url(url)
+                return _render_imported_recipe(request, url, recipe_data, image_file)
+            except safe_fetch.UnsafeURL as e:
                 context['scrape_errors'] = [f'Error fetching URL: {str(e)}']
-        except Exception as e:
-            context['scrape_errors'] = [f'Error parsing recipe: {str(e)}']
+            except requests.RequestException as e:
+                status = e.response.status_code if e.response is not None else None
+                if status in REFUSED_STATUSES:
+                    context['scrape_errors'] = [f"This site doesn't allow automatic imports (it answered {status})."]
+                    context['paste_form'] = PastedPageForm(initial={'url': url})
+                else:
+                    context['scrape_errors'] = [f'Error fetching URL: {str(e)}']
+            except Exception as e:
+                context['scrape_errors'] = [f'Error parsing recipe: {str(e)}']
 
     context['batch_form'] = URLScrapeFormBatch(initial={'urls': url})
     return render(request, 'main/recipe_add_url.html', context)

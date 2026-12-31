@@ -557,6 +557,19 @@ class URLScrapeFormBatch(forms.Form):
         return urls
 
 
+class PastedPageForm(forms.Form):
+    """A recipe page's source, copied from the user's browser because the site
+    refused the importer."""
+
+    url = forms.URLField(assume_scheme='https', widget=forms.HiddenInput,
+                         error_messages={'required': "The recipe's address is missing. Start again from its URL."})
+    page_source = forms.CharField(
+        label='Page source',
+        error_messages={'required': 'Paste the page source first.'},
+        widget=forms.Textarea(attrs={'class': 'form-control font-monospace', 'rows': '6', 'spellcheck': 'false'}),
+    )
+
+
 class AuditRetentionForm(forms.ModelForm):
     """How long the audit log keeps its history."""
 

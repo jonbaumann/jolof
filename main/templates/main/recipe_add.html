@@ -30,7 +30,12 @@
     }
 </style>
 
-{% if scraped %}
+{% if nothing_found %}
+  <div class="alert alert-warning">
+    <i class="bi bi-exclamation-triangle"></i> No ingredients or steps were found on <a href="{{ source_url }}" target="_blank">{{ source_url }}</a>
+    <br><small>Copy them over by hand below, then save.</small>
+  </div>
+{% elif scraped %}
   <div class="alert alert-primary">
     <i class="bi bi-check-circle"></i> Recipe imported from <a href="{{ source_url }}" target="_blank">{{ source_url }}</a>
     <br><small>Review and modify the information below as needed, then save.</small>

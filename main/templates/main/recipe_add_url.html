@@ -28,4 +28,38 @@
     {% include 'partials/url_import_errors.html' with errors=scrape_errors %}
     {% endif %}
  </div>
+{% if paste_form %}
+{% with url=paste_form.initial.url %}
+<div class="card" id="paste-page">
+    <div class="card-body">
+        <h5 class="card-title">Paste the page instead</h5>
+        <p>The site will still show the recipe to you, so you can hand the page to Jolof yourself:</p>
+        <ol>
+            <li>{% if url %}<a href="{{ url }}" target="_blank" rel="noopener">Open the recipe</a>{% else %}Open the recipe{% endif %} on a computer.</li>
+            <li>View its source: <kbd>Ctrl</kbd>+<kbd>U</kbd> on Windows, or <kbd>⌘</kbd>+<kbd>⌥</kbd>+<kbd>U</kbd> on a Mac.
+                In Safari, first turn on the web developer features in its Advanced settings.</li>
+            <li>Select all of it, copy it, and paste it here.</li>
+        </ol>
+        <form method="post" action="{% url 'recipe-add-url' %}" id="paste-page-form">
+            {% csrf_token %}
+            {{ paste_form.url }}
+            <label class="form-label" for="{{ paste_form.page_source.id_for_label }}">Page source</label>
+            {{ paste_form.page_source }}
+            <button type="submit" class="btn btn-primary mt-3"><i class="bi bi-clipboard-check"></i> Read Recipe</button>
+        </form>
+    </div>
+</div>
+<script>
+// Pages can run to megabytes, nearly all of it scripts and styles the importer
+// doesn't read, so send only the rest. DOMParser doesn't run or load anything.
+document.getElementById('paste-page-form').addEventListener('submit', function () {
+    const box = this.elements.page_source;
+    if (!box.value.includes('<')) return;
+    const page = new DOMParser().parseFromString(box.value, 'text/html');
+    page.querySelectorAll('script:not([type="application/ld+json"]), style, svg, iframe').forEach(el => el.remove());
+    box.value = page.documentElement.outerHTML;
+});
+</script>
+{% endwith %}
+{% endif %}
 {% endblock %}
